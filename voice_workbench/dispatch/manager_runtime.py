@@ -1,0 +1,72 @@
+"""把 `Manager` 接到代理需要的两个动作上：交活、看进度。
+
+代理不需要知道推理怎么跑，只需要「给我一个 job_id」和「这个 job 到哪了」。
+这两件事在 `Manager` 里都已经有，这里只做形状适配，不复制任何逻辑——
+一旦这里开始自己判断状态，就等于给队列加了第二份真相。
+"""
+from __future__ import annotations
+
+import time
+
+
+class ManagerRuntime:
+    def __init__(self, manager, prefix: str = "[主电脑] "):
+        self.manager = manager
+        # 前缀是给人看的来源标记：从机库里应该一眼看出这条是别人派来的。
+        # 自测用空前缀，否则标题会变成「[主电脑] [自测] …」，两次前缀等于没说。
+        self.prefix = prefix
+        self._voices: list[str] | None = None
+        self._voices_at = 0.0
+
+    def voices(self):
+        """这台电脑真正能接的音色 id；读不到配置时返回 None（＝不知道）。
+
+        为什么要报给主端：缺音色的从机如果照旧领活，会在提交那一刻抛
+        `VOICE_NOT_FOUND`，主端白扣三次尝试再把那一段标成 failed。先报清单，
+        主端就只把做得了的活派过来。
+
+        缓存 30 秒：认领每 2 秒一次，而 `config.voices()` 要读一遍 config.json
+        再跑模板推导。交接完资产本来就要重启程序，不怕缓存过期。
+        """
+        now = time.monotonic()
+        if now - self._voices_at < 30.0:
+            return self._voices
+        try:
+            # 模板（is_template）没有参考音频，提交时会被判 VOICE_NOT_FOUND，
+            # 报成「能做」等于把必然失败的任务领回来。
+            self._voices = sorted({str(item.get("id")) for item in self.manager.config.voices()
+                                   if item.get("id") and not item.get("is_template")})
+        except Exception:                      # noqa: BLE001 - 配置读不出来不该让认领挂掉
+            self._voices = None
+        self._voices_at = now
+        return self._voices
+
+    def submit(self, title: str, voice: str, overrides: dict | None, texts) -> str:
+        segments = [{"text": str(text)} for text in texts]
+        return self.manager.submit(f"{self.prefix}{title}", voice, segments, overrides=overrides or None)
+
+    def progress(self, job_id: str) -> dict:
+        job = self.manager.store.get(job_id)
+        if job is None:
+            return {"status": "failed", "completed": 0, "total": 0, "segments": [],
+                    "error": {"message": "任务在这台电脑上找不到了"}}
+        segments = job.get("segments") or []
+        states = {item["status"] for item in segments}
+        if segments and states == {"done"}:
+            status = "done"
+        elif "cancelled" in states:
+            status = "cancelled"
+        elif "failed" in states and states <= {"failed", "cancelled", "done"}:
+            status = "failed"
+        else:
+            status = "running" if "running" in states else "queued"
+        return {"status": status, "completed": job.get("completed", 0), "total": job.get("total", 0),
+                "segments": [{"idx": item["idx"], "status": item["status"],
+                              "audio": item.get("audio"), "error": item.get("error")}
+                             for item in segments]}
+
+    def cancel(self, job_id: str):
+        self.manager.store.cancel(job_id)
+
+
+__all__ = ["ManagerRuntime"]

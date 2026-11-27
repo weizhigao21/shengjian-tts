@@ -87,8 +87,10 @@ echo 主程序:   %~dp0dist\声笺\声笺.exe
 echo.
 echo 请分发 dist 中自动生成的版本 ZIP，首次运行无需安装 Python。
 echo GGUF 模型、audio.cpp 引擎及备用 IndexTTS 环境需另行配置。
-echo 安装版数据位于用户目录，首次升级自动迁移原 EXE 同级 data。
-echo ZIP 不包含 data、参考音频和历史生成音频，已有发布目录 data 会保留。
+echo 安装版数据在用户目录。
+echo 升级时会自动迁移原 EXE 同级的 data。
+echo ZIP 不含 data 与参考音频。
+echo 已有 data 目录不会被覆盖。
 echo.
 if /i "%~1"=="--no-pause" exit /b 0
 explorer "%~dp0dist\声笺" >nul 2>nul

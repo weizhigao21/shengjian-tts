@@ -257,17 +257,31 @@ def summarize(entries) -> dict:
 
 
 def build(data_dir, scope: str = "batch", install_dir=None, snapshot: Path | None = None,
-          version: str = "", cache_only: bool = False) -> dict:
-    """Return a JSON-ready manifest. Set cache_only to skip hashing (fast preview)."""
+          version: str = "", cache_only: bool = False, progress=None) -> dict:
+    """Return a JSON-ready manifest. Set cache_only to skip hashing (fast preview).
+
+    ``progress(done, total, done_bytes)`` 在计算校验值时按批回调：首次要给 10 GB
+    算 sha256，一两分钟里界面必须能说出「到哪了」，而不是一直转圈。
+    """
     if scope not in SCOPES:
         raise ValueError(f"未知的交接范围：{scope}")
     data_dir = Path(data_dir)
     cache_path = data_dir / "handoff" / CACHE_NAME
     cache = None if cache_only else _load_cache(cache_path)
     started = time.time()
-    entries = _program_entries(Path(install_dir) if install_dir else None, cache)
-    entries += _data_entries(data_dir, scope, cache, snapshot)
+    # 先只收集条目（不哈希），拿到总数才好报进度；哈希在下面一遍补上。
+    entries = _program_entries(Path(install_dir) if install_dir else None, None)
+    entries += _data_entries(data_dir, scope, None, snapshot)
     if not cache_only:
+        done_bytes = 0
+        for index, entry in enumerate(entries):
+            entry["sha256"] = digest(Path(entry["source"]), cache)
+            done_bytes += entry["size"]
+            if progress is not None and (index % 32 == 0 or index + 1 == len(entries)):
+                try:
+                    progress(index + 1, len(entries), done_bytes)
+                except Exception:              # noqa: BLE001 - 进度条不该拖垮清单
+                    pass
         atomic_json(cache_path, cache)
     return {"schema": SCHEMA, "version": version, "scope": scope, "scope_label": SCOPES[scope]["label"],
             "created": started, "data_dir": str(data_dir),
@@ -285,6 +299,7 @@ class Builder:
         self.version = version
         self.lock = threading.Lock()
 
-    def build(self, scope="batch", snapshot=None, cache_only=False):
+    def build(self, scope="batch", snapshot=None, cache_only=False, progress=None):
         with self.lock:
-            return build(self.data_dir, scope, self.install_dir, snapshot, self.version, cache_only)
+            return build(self.data_dir, scope, self.install_dir, snapshot, self.version,
+                         cache_only, progress)

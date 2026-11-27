@@ -61,8 +61,28 @@ class Manager(BatchExecution, InferenceTelemetry):
         self.benchmark = InferenceBenchmark(self)
         # 主仆模式：把程序与资产交给另一台电脑，默认不启动，按需监听。
         from .handoff.server import HandoffState
+        from .handoff.pull import PullState
         from .runtime import frozen, project_root
         self.handoff = HandoffState(self.root, project_root() if frozen() else None, __version__)
+        # 主仆模式的第二段：资产交接完之后，主电脑把文本派给从机去算。
+        # 代理只排队与回传，推理仍然走本机已有的队列，所以从机的显存调度、
+        # 缓存与降级策略都不必写第二遍。
+        from .dispatch.agent import Agent as DispatchAgent
+        from .dispatch.manager_runtime import ManagerRuntime
+        from .dispatch.runtime import RuntimeReport
+        from .dispatch.selftest import SelfTest as DispatchSelfTest
+        self.dispatch_agent = DispatchAgent(ManagerRuntime(self))
+        # 从机交回的音频要装回作品：hub 只有 data/dispatch，够不到作品库，
+        # 所以回填能力由这里注入。两边都构造完之后再挂，避免初始化顺序上的环。
+        from .dispatch.adopter import ResultAdopter
+        self.result_adopter = ResultAdopter(self)
+        self.handoff.hub.on_result = self.result_adopter.adopt
+        self.runtime_report = RuntimeReport(self)
+        # 自测：在同一台机器上把「入池 → 领活 → 批量推理 → 回传」跑一遍真活。
+        # 它是唯一能在交付前回答「这台机器到底能不能扛 50 条」的东西。
+        self.dispatch_selftest = DispatchSelfTest(self)
+        # 反过来那条路：这台电脑从别处拉。两端都在界面里点，不必再走浏览器。
+        self.pull = PullState(self.root, project_root() if frozen() else None)
         self.store.recover()
         self.thread = threading.Thread(target=self._work, name="voice-queue", daemon=True)
         self.thread.start()
@@ -460,7 +480,10 @@ class Manager(BatchExecution, InferenceTelemetry):
         self.batch.setup.close()
         self.benchmark.close()
         self.models.close()
+        self.dispatch_agent.stop()
+        self.dispatch_selftest.stop()
         self.handoff.stop()
+        self.pull.close()
         self.audio_editor.close()
         self.translation.close()
         self.recognition.close()

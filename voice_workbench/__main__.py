@@ -18,7 +18,7 @@ def main():
         sys.exit(receive_main(sys.argv[2:]))
     parser = argparse.ArgumentParser(description="本地配音工作台")
     parser.add_argument("--version", action="version", version=f"声笺 {__version__}")
-    parser.add_argument("mode", choices=["gui", "serve", "mcp"], nargs="?", default="gui")
+    parser.add_argument("mode", choices=["gui", "serve", "mcp", "slave"], nargs="?", default="gui")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--data-dir", type=Path, default=None,
                         help="指定数据目录；安装版默认使用用户目录并迁移旧版 data")
@@ -53,6 +53,10 @@ def main():
             server.run()
         finally:
             clear_identity(args.data_dir)
+    elif args.mode == "slave":
+        # 从机只开一个极简控制台：接指令、显示运行库，别的一概不给。
+        from .desktop.slave_window import launch as launch_slave
+        launch_slave(args.port, args.data_dir)
     else:
         from .gui import launch
         launch(args.port, args.data_dir)

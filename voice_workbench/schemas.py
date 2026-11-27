@@ -194,3 +194,11 @@ class LegacyInput(BaseModel):
 class HandoffStart(BaseModel):
     """主仆模式要交接的范围；默认只带批量生成必需的部分。"""
     scope: Literal["batch", "recognition", "full"] = "batch"
+
+
+class HandoffPull(BaseModel):
+    """被控端发起接收；地址留空表示同网段自动寻找主电脑。"""
+    host: str = ""
+    port: int = 0
+    code: str = ""
+    wait: int = 300

@@ -942,6 +942,8 @@ QSplitter::handle { background:#f0ece5; }
 QSplitter::handle:vertical { height:1px; }
 QFrame#clipList { background:#ffffff; border:1px solid #e0dad0; border-radius:12px; }
 QFrame#toast { background:#ffffff; border:1px solid #e0dad0; border-radius:8px; }
+/* 另一台电脑申请接入：贴在页头下面的提示条，不挡操作 */
+QFrame#handoffBanner { background:#fdf7ec; border-bottom:1px solid #e8dcc4; }
 QWidget#transport { background:#ffffff; border-top:1px solid #f0ece5; }
 QFrame#voiceTicket { background:transparent; border:0; }
 QFrame#dialogSurface { background:#ffffff; border:1px solid #e5e0d8; border-radius:14px; }
@@ -964,6 +966,9 @@ QSlider::groove:horizontal:disabled { background:#f2eee7; }
 QSlider::handle:horizontal:disabled { background:#ded7cc; }
 QProgressBar { border:0; background:#efeae1; border-radius:2px; max-height:4px; min-height:4px; }
 QProgressBar::chunk { background:#d9601f; border-radius:2px; }
+/* 设备间复制的进度条要能看出「一格一格在走」：4 px 在笔记本屏上几乎看不见。 */
+QProgressBar#handoffProgress { min-height:10px; max-height:10px; border-radius:5px; }
+QProgressBar#handoffProgress::chunk { border-radius:5px; }
 QProgressBar#benchmarkProgress { min-height:8px; max-height:8px; border-radius:4px; background:#efeae1; }
 QProgressBar#benchmarkProgress::chunk { background:#d9601f; border-radius:4px; }
 QWidget#engineManagement QProgressBar { min-height:3px; max-height:3px; border-radius:1px; }

@@ -71,6 +71,7 @@ def test_modular_routes_preserve_the_previous_external_http_contract(tmp_path):
         if path.startswith('/handoff'):
             actual['paths'].pop(path)
     actual['components']['schemas'].pop('HandoffStart')
+    actual['components']['schemas'].pop('HandoffPull')
     # New editors add optional metadata and per-segment presets. Keep the
     # v0.7.20 fixture frozen to protect every previously published field/route.
     schemas = actual['components']['schemas']

@@ -13,12 +13,15 @@ class PreferencesSettings:
         layout.addWidget(self.settings_group([
             self.settings_row("数据保存位置", self.data_location, (self.open_files_button,)),
             self.settings_row("本地服务", "双语工作流通过这个地址接入。", (label(f"127.0.0.1:{self.owner.port}", "hint"),))]))
+        # 设备间复制排在「程序更新」前面：1080×720 的笔记本窗口里，它原来整块
+        # 都在折叠线以下，进度条和「允许接入」根本进不了视野。
+        # 这一行只是入口：真正的操作在「主仆模式」窗口里按角色分页。
+        from .handoff import PairingEntry
+        self.handoff = PairingEntry(self)
+        layout.addWidget(self.handoff)
         from .app_updates import AppUpdateControls
         self.app_updates = AppUpdateControls(self)
         layout.addWidget(self.app_updates)
-        from .handoff import HandoffControls
-        self.handoff = HandoffControls(self)
-        layout.addWidget(self.handoff)
         layout.addStretch()
         self.pages.addWidget(scroll)
 

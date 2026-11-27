@@ -336,6 +336,24 @@ class Store:
                  int(cached), duration, generation_seconds, json.dumps(inference) if inference else None, job_id, index))
             self._refresh(job_id)
 
+    def adopt(self, job_id, index, *, audio="", duration=None, generation_seconds=None, inference=None):
+        """把别处算好的音频登记成这一段的结果（主仆模式的回填）。
+
+        和 finish() 只差准入条件：finish 认的是自己刚标成 running 的行，这里认
+        queued / failed / cancelled——远程回填时那段可能从没在本机跑过，也可能
+        本地试过一次失败了。running 一律不认：本机正在生成它，谁先完成谁算数，
+        远程结果只留在 inbox 里当备份。
+        """
+        with self.lock, self.db:
+            cursor = self.db.execute("""UPDATE segments SET status='done',audio=?,error=NULL,cached=0,
+                duration=COALESCE(?,duration),generation_seconds=COALESCE(?,generation_seconds),
+                inference=COALESCE(?,inference)
+                WHERE job_id=? AND idx=? AND status IN ('queued','failed','cancelled')""",
+                (audio, duration, generation_seconds,
+                 json.dumps(inference) if inference else None, job_id, index))
+            self._refresh(job_id)
+            return bool(cursor.rowcount)
+
     def _refresh(self, job_id):
         states = {r[0] for r in self.db.execute("SELECT status FROM segments WHERE job_id=? AND audio_deleted=0 GROUP BY status", (job_id,))}
         state = "draft" if not states else "running" if "running" in states else "queued" if "queued" in states else "failed" if "failed" in states else "cancelled" if "cancelled" in states else "done"

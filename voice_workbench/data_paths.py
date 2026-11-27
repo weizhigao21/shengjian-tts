@@ -168,6 +168,25 @@ def _copy_legacy_data(source, target):
             shutil.rmtree(stage)
 
 
+def apply_incoming(root):
+    """把上次接收时没能覆盖、停在 ``*.incoming`` 的文件换上。
+
+    接收时声笺通常还开着，``tasks.sqlite3`` 这类文件被本进程持有写句柄，
+    改名会得到 WinError 5。接收端于是把内容存成 ``tasks.sqlite3.incoming``；
+    下一次启动时这些句柄都释放了，在这里统一换名。换不了就留着，下次再来。
+    """
+    root = Path(root)
+    changed = []
+    for parked in sorted(root.rglob("*.incoming")):
+        target = parked.with_name(parked.name[: -len(".incoming")])
+        try:
+            os.replace(parked, target)
+        except OSError:
+            continue
+        changed.append(str(target))
+    return changed
+
+
 def prepare_data_dir(port=8765):
     target = default_data_dir().resolve()
     if frozen() and not ((target / "config.json").exists() or (target / "tasks.sqlite3").exists()):
@@ -175,6 +194,8 @@ def prepare_data_dir(port=8765):
         if (source / "config.json").is_file():
             # Keep a running legacy service and its downloads in the same directory until exit.
             if _legacy_in_use(source, port):
+                apply_incoming(source)
                 return source
             migrate_legacy_data(source, target)
+    apply_incoming(target)
     return target

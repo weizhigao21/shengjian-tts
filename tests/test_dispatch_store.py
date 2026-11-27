@@ -1,0 +1,226 @@
+"""派活账本：重启之后池子、登记与回执都还在。
+
+这些用例都直接开两个 `MasterHub`（同一个目录，先写后读），因为要守的正是
+「主端重启」这一件事——它以前表现为「队列清空、从机全部掉线、算了一半的段重来」。
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+from voice_workbench.dispatch import protocol as p
+from voice_workbench.dispatch.hub import MasterHub
+from voice_workbench.dispatch.store import DispatchStore, DB_NAME
+
+
+def plan(hub, texts=("一", "二"), chunk=1, job="job-1", title="作品"):
+    return hub.plan(title, "voice-1", None, list(texts), chunk=chunk, job=job)
+
+
+def test_the_pool_survives_a_restart(tmp_path):
+    first = MasterHub(tmp_path)
+    created = plan(first, texts=("一", "二", "三"))["created"]
+    assert len(created) == 3
+    del first
+
+    second = MasterHub(tmp_path)
+    assert [task["id"] for task in second.tasks.values()] == created, "顺序也要保住（FIFO 派活靠它）"
+    assert second.snapshot()["counts"][p.QUEUED] == 3
+    assert second.claim("slave-a", "STUDIO")["id"] == created[0]
+
+
+def test_a_running_batch_can_be_resumed_by_the_same_slave(tmp_path):
+    """重启前正在算的那一批：租约还新鲜，就该还给同一台机器接着算。"""
+    first = MasterHub(tmp_path)
+    plan(first, texts=("一",))
+    run = first.poll("slave-a", "STUDIO", None)["run"]
+    assert run is not None
+    epoch, run_id = run["epoch"], run["id"]
+    del first
+
+    second = MasterHub(tmp_path)
+    answer = second.poll("slave-a", "STUDIO", None, run=run_id, epoch=epoch)
+    assert answer["run"] and answer["run"]["id"] == run_id
+    assert answer["run"]["epoch"] == epoch, "重启不该换凭据：换了就等于把在算的结果作废"
+    # 另一台机器拿不走它。
+    assert second.poll("slave-b", "LAPTOP", None)["run"] is None
+
+
+def test_registration_tokens_survive_a_restart(tmp_path):
+    first = MasterHub(tmp_path)
+    answer = first.enroll("slave-a", "STUDIO", p.PROTOCOL)
+    token = answer["token"]
+    assert first.authorize("slave-a", token) == ""
+    del first
+
+    second = MasterHub(tmp_path)
+    assert second.authorize("slave-a", token) == "", "重启后不该让所有从机重新登记"
+    assert second.authorize("slave-a", "wrong") == "DISPATCH_BAD_TOKEN"
+
+
+def test_receipts_survive_so_a_batch_can_finish_after_restart(tmp_path):
+    """传了一半断电：重启后只补缺的那条，已经收到的不用重传。"""
+    import hashlib
+
+    first = MasterHub(tmp_path)
+    plan(first, texts=("一", "二"), chunk=2)
+    run = first.poll("slave-a", "STUDIO", None)["run"]
+    first.start("slave-a", run["id"], run["epoch"])
+    data = b"RIFF" + b"\0" * 16
+    first.upload("slave-a", run["id"], run["items"][0]["id"], run["epoch"], data,
+                 hashlib.sha256(data).hexdigest())
+    del first
+
+    second = MasterHub(tmp_path)
+    task = second.tasks[run["id"]]
+    assert len(task["received"]) == 1, "回执必须一起活下来"
+    assert second.poll("slave-a", "STUDIO", None, run=run["id"], epoch=run["epoch"])["run"]
+    # 只补第二条，然后正常收尾。
+    other = b"RIFF" + b"\1" * 16
+    second.upload("slave-a", run["id"], run["items"][1]["id"], run["epoch"], other,
+                  hashlib.sha256(other).hexdigest())
+    answer = second.commit("slave-a", run["id"], run["epoch"],
+                           [item["id"] for item in run["items"]], "ok", "")
+    assert answer["state"] == p.DONE and answer["received"] == 2
+
+
+def test_prune_drops_only_old_finished_tasks(tmp_path):
+    hub = MasterHub(tmp_path)
+    done_id = plan(hub, texts=("完成",), job="j1")["created"][0]
+    todo_id = plan(hub, texts=("待办",), job="j2")["created"][0]
+    task = hub.tasks[done_id]
+    task["state"] = p.DONE
+    task["updated"] = 0.0
+    hub.store.save_task(task)
+    del hub
+
+    again = MasterHub(tmp_path)
+    assert done_id not in again.tasks, "过了保留期的成品任务该清掉"
+    assert todo_id in again.tasks, "没跑完的任务永远不清"
+
+
+def test_a_broken_database_is_quarantined_and_work_continues(tmp_path):
+    root = tmp_path / "dispatch"
+    root.mkdir(parents=True)
+    (root / DB_NAME).write_bytes(b"this is not a sqlite file")
+    hub = MasterHub(root)
+    assert hub.store.error, "坏库要留下原因，而不是静默当空库"
+    assert hub.store.quarantined and Path(hub.store.quarantined).is_file()
+    # 仍然能派活：账本坏了顶多多算一遍，不该让派活功能起不来。
+    assert plan(hub, texts=("一段",))["created"]
+    assert hub.claim("slave-a", "STUDIO") is not None
+
+
+def test_disabled_store_touches_no_file(tmp_path):
+    hub = MasterHub(tmp_path, settings={"database": {"enabled": False}})
+    assert hub.store.enabled is False
+    plan(hub, texts=("一段",))
+    assert not (tmp_path / DB_NAME).exists()
+    assert hub.claim("slave-a", "STUDIO") is not None
+
+
+def test_a_custom_path_is_honoured(tmp_path):
+    target = tmp_path / "elsewhere" / "ledger.sqlite3"
+    hub = MasterHub(tmp_path / "data", settings={"database": {"path": str(target)}})
+    plan(hub, texts=("一段",))
+    assert target.is_file()
+    assert hub.snapshot()["store"]["path"] == str(target)
+
+
+def test_store_keeps_peers_without_tokens_out_of_the_file(tmp_path):
+    hub = MasterHub(tmp_path)
+    hub.claim("ghost", "只看不接活")          # 没有 enroll，没有 token
+    hub.enroll("slave-a", "STUDIO", p.PROTOCOL)
+    del hub
+    again = MasterHub(tmp_path)
+    assert "slave-a" in again.peers
+    assert "ghost" not in again.peers, "没登记过的设备不该被写进设备表"
+
+
+def test_store_status_is_reported_for_diagnostics(tmp_path):
+    hub = MasterHub(tmp_path)
+    status = hub.snapshot()["store"]
+    assert status["enabled"] is True and status["schema"] == 2, "2 = 加了修订号 rev（多进程对账）"
+    assert status["path"].endswith(DB_NAME)
+
+
+# -- 多进程：账本就是队列，不需要「谁是主」 --------------------------------
+
+
+def test_two_processes_never_hand_out_the_same_task(tmp_path):
+    """两个进程共用一本账：领活是一次原子更新，做完再回来领下一条。"""
+    first = MasterHub(tmp_path)
+    ids = plan(first, texts=("一", "二", "三"))["created"]
+    second = MasterHub(tmp_path)            # 同一个目录 = 同一本账
+
+    taken_a = first.claim("slave-a", "A")
+    taken_b = second.claim("slave-b", "B")
+    assert taken_a["id"] != taken_b["id"], "同一条不能被两个进程派出去两次"
+    assert first.claim("slave-a", "A")["id"] == taken_a["id"], "幂等：手上还有活就先还给它"
+    taken_c = first.claim("slave-c", "C")
+    assert {taken_a["id"], taken_b["id"], taken_c["id"]} == set(ids)
+    assert second.claim("slave-d", "D") is None, "池子空了，第二个进程也看得到"
+
+
+def test_work_added_by_one_process_is_seen_by_the_other(tmp_path):
+    first = MasterHub(tmp_path)
+    second = MasterHub(tmp_path)
+    created = plan(first, texts=("新活",))["created"][0]
+    assert second.claim("slave-b", "B")["id"] == created, "别人入池的活，我这边也要领得到"
+
+
+def test_a_lease_is_persisted_periodically_not_on_every_heartbeat(tmp_path):
+    now = [1000.0]
+    hub = MasterHub(tmp_path, clock=lambda: now[0])
+    plan(hub, texts=("一",))
+    run = hub.poll("slave-a", "S", None)["run"]
+    base = hub.store.current_rev()
+    for _ in range(4):                      # 8 秒，4 次心跳
+        now[0] += 2
+        hub.poll("slave-a", "S", None, run=run["id"], epoch=run["epoch"])
+    assert hub.store.current_rev() == base, "2 秒一次的心跳每次都写盘，账本会长得很快"
+    now[0] += 6                             # 跨过 1/3 个租约（10 秒）
+    hub.poll("slave-a", "S", None, run=run["id"], epoch=run["epoch"])
+    assert hub.store.current_rev() == base + 1, "但隔一段必须写一次，别的进程才知道它还活着"
+
+
+def test_another_process_does_not_steal_live_work_because_the_lease_is_visible(tmp_path):
+    """别的进程靠账本里的租约判断「这台是不是死了」。
+
+    领取时写的租约是 30 秒；我每 12 秒心跳一次并跨过 10 秒的落盘间隔，
+    账本里的租约就跟着往前走。只看领取时那一版的话，另一个进程会以为这批过期了。
+    """
+    now = [1000.0]
+    mine = MasterHub(tmp_path, clock=lambda: now[0])
+    plan(mine, texts=("一",))
+    run = mine.poll("slave-a", "S", None)["run"]
+    # 第二个进程的时钟快 20 秒。
+    other = MasterHub(tmp_path, clock=lambda: now[0] + 20)
+    assert other.poll("slave-b", "B", None)["run"] is None, "租约还在：别抢"
+    now[0] += 12                            # 1012：账本里的租约还剩 18 秒，但它那边是 1032
+    mine.poll("slave-a", "S", None, run=run["id"], epoch=run["epoch"])
+    # 不落盘的话它看到的是 1030 < 1032，会把这批抢走；落盘了，租约已经是 1042。
+    assert other.poll("slave-b", "B", None)["run"] is None, "还活着就还轮不到别人"
+    # 我真的不吭声了：租约到期，另一个进程才接手，而且是新的凭据。
+    now[0] += 40
+    taken = other.poll("slave-b", "B", None)["run"]
+    assert taken and taken["id"] == run["id"] and taken["epoch"] > run["epoch"]
+
+
+def test_replanning_in_another_process_does_not_reset_running_work(tmp_path):
+    """内容一样的任务 id 也一样。重复入池在账本里必须认出「已经有了」。
+
+    另一个进程的内存里可能还是「排队中」（它构造得早）；照新建去覆盖，
+    就等于把正在算的那条重置回队列、再派一次。
+    """
+    first = MasterHub(tmp_path)
+    made = plan(first, texts=("一",))["created"]
+    taken = first.claim("slave-a", "A")
+    second = MasterHub(tmp_path)
+    second.tasks[made[0]]["state"] = "queued"       # 模拟它手里那份过期的副本
+
+    answer = plan(second, texts=("一",))
+    assert answer["created"] == [] and answer["reused"] == 1
+    assert second.claim("slave-b", "B") is None, "正在跑的那条不该被重置回队列"
+    assert first.claim("slave-a", "A")["id"] == taken["id"], "原来那台手上的活还在"

@@ -1,182 +1,99 @@
-"""局域网分发控件：主电脑这边只需要「开始」和「把地址给另一台电脑」。
+"""设置页这一块现在只剩一个入口。
 
-界面不直接搬文件，全部通过本地服务完成；这里只负责展示状态、复制地址、
-下载引导包。清单包含 1.8 万个文件时哈希要算一阵，所以准备阶段也要有反馈。
+原来这里塞着「发送 / 接收 / 作为从机」三张卡片，加起来七百多行，而且把
+两件不同性质的事画成了并排：资产交接是一次性的，任务派发是每天都做的。
+它们现在搬进了「主仆模式」窗口（`desktop/pairing/`），按角色分页。
+
+保留这个模块是因为设置页需要一个「入口 + 一句话状态」的位置——不打开窗口
+也要能看出「现在有没有在传」「有没有从机连着」。
 """
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QGuiApplication
-from PyQt6.QtWidgets import QComboBox, QHBoxLayout, QProgressBar, QVBoxLayout, QWidget
+import time
 
-from ...handoff.manifest import SCOPES
+from PyQt6.QtWidgets import QVBoxLayout, QWidget
+
 from ...ui import button, label
 from ..api_client import checked
+from .common import settings_group, settings_row
 
 
-def _size(value):
-    return f"{value / 1024 ** 3:.1f} GB" if value >= 1024 ** 3 else f"{value / 1024 ** 2:.0f} MB"
+class PairingEntry(QWidget):
+    """一行摘要 + 一个按钮。真正的操作全在窗口里。"""
 
-
-class HandoffControls(QWidget):
     def __init__(self, settings):
         super().__init__(settings)
-        self.settings, self.owner = settings, settings.owner
-        self.state = None
+        self.settings = settings
+        self.owner = getattr(settings, "owner", None)
+        self.window = None
+        self._busy = False
+        self._at = 0.0
+
+        self.status = label("把程序、模型与声音交给另一台电脑，或者接它的活。", "hint")
+        self.status.setWordWrap(True)
+        self.open_button = button("打开主仆模式", self.open_window, "link")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(0)
+        layout.addWidget(settings_group([settings_row(
+            "主仆模式", self.status, (self.open_button,))]))
 
-        self.status = label("把程序、模型和声音直接交给同网段的另一台电脑，不必重新下载。", "hint")
-        self.status.setWordWrap(True)
-        self.scope = QComboBox()
-        for key, value in SCOPES.items():
-            self.scope.addItem(value["label"], key)
-        self.scope.setFixedWidth(200)
-        self.start_button = button("开始分发", self.start, "link")
-        self.stop_button = button("结束", self.stop, "close", "ghost")
-        self.stop_button.hide()
-        layout.addWidget(settings.settings_group([
-            settings.settings_row("局域网分发", self.status, (self.scope, self.start_button, self.stop_button))]))
-
-        self.detail = QWidget()
-        detail = QVBoxLayout(self.detail)
-        detail.setContentsMargins(0, 0, 0, 0)
-        detail.setSpacing(10)
-        self.address_row = QWidget()
-        address_layout = QHBoxLayout(self.address_row)
-        address_layout.setContentsMargins(0, 0, 0, 0)
-        address_layout.setSpacing(8)
-        self.address = label("", "muted")
-        self.address.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        address_layout.addWidget(self.address, 1)
-        self.copy_button = button("复制地址", self.copy, "folder", "ghost")
-        address_layout.addWidget(self.copy_button)
-        self.bootstrap_button = button("下载引导包", self.download_bootstrap, "import", "ghost")
-        address_layout.addWidget(self.bootstrap_button)
-        detail.addWidget(self.address_row)
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
-        self.progress.setTextVisible(True)
-        self.progress.setFormat("等待另一台电脑连接")
-        detail.addWidget(self.progress)
-        # 同网段的另一台声笺广播找到这里时出现在这一行：发现是公开的，
-        # 但要不要把模型和声音交出去，得在这台电脑上点一下。
-        self.pending_row = QWidget()
-        pending = QHBoxLayout(self.pending_row)
-        pending.setContentsMargins(0, 0, 0, 0)
-        pending.setSpacing(8)
-        self.pending_label = label("", "muted")
-        self.pending_label.setWordWrap(True)
-        pending.addWidget(self.pending_label, 1)
-        self.allow_button = button("允许接入", self.allow, "check", "primary")
-        pending.addWidget(self.allow_button)
-        pending.addWidget(button("拒绝", self.deny, "close", "ghost"))
-        self.pending_row.hide()
-        detail.addWidget(self.pending_row)
-        self.pending_token = ""
-        self.hint = label("", "hint")
-        self.hint.setWordWrap(True)
-        detail.addWidget(self.hint)
-        self.detail.hide()
-        layout.addWidget(self.detail)
-
-        self.timer = QTimer(self)
-        self.timer.setInterval(1200)
-        self.timer.timeout.connect(self.poll)
-
-    # -- actions -----------------------------------------------------------
-    def start(self):
-        self.start_button.setEnabled(False)
-        self.status.setText("正在整理清单：统计文件并计算校验值，首次需要一两分钟…")
-        action = lambda client: checked(client.post("/handoff/start", json={"scope": self.scope.currentData()}))
-        self.owner.call(action, self.apply, self.failed)
-
-    def stop(self):
-        self.owner.call(lambda client: checked(client.post("/handoff/stop")), self.apply, self.failed)
-
-    def poll(self):
-        self.owner.call(lambda client: checked(client.get("/handoff")), self.apply, lambda error: None)
-
-    def copy(self):
-        QGuiApplication.clipboard().setText(self.address.text())
-        self.hint.setText("地址已复制，粘到另一台电脑的浏览器里就能下载引导包。")
-
-    def allow(self):
-        self.decide("approve")
-
-    def deny(self):
-        self.decide("deny")
-
-    def decide(self, action):
-        token = self.pending_token
-        if not token:
-            return
-        self.allow_button.setEnabled(False)
-        self.owner.call(lambda client: checked(client.post(f"/handoff/pair/{token}/{action}")),
-                        lambda result: (self.pending_row.hide(), self.poll()),
-                        self.failed)
-
-    def download_bootstrap(self):
-        from PyQt6.QtCore import QUrl
-        from PyQt6.QtGui import QDesktopServices
-        # The browser handles the save dialog; the archive is a few kilobytes.
-        QDesktopServices.openUrl(QUrl(self.owner.url + "/handoff/bootstrap"))
-
-    def failed(self, message):
-        self.start_button.setEnabled(True)
-        self.status.setText(str(message))
-        self.timer.stop()
-
-    # -- rendering ---------------------------------------------------------
-    def apply(self, state):
-        self.state = state
-        phase = state.get("phase", "idle")
-        ready = phase == "ready"
-        busy = phase == "preparing"
-        self.start_button.setEnabled(not ready and not busy)
-        self.stop_button.setVisible(ready or busy)
-        self.detail.setVisible(ready or busy)
-        if busy:
-            self.status.setText("正在整理清单：统计文件并计算校验值，首次需要一两分钟…")
-            self.progress.setRange(0, 0)
-        elif ready:
-            total = state.get("bytes", 0)
-            self.status.setText(f"已就绪：{state.get('scope_label', '')} · {state.get('files', 0)} 个文件 / {_size(total)}")
-            self.address.setText(state.get("url", ""))
-            self.progress.setRange(0, 100)
-            done = state.get("sent_bytes", 0)
-            percent = min(100, int(done * 100 / total)) if total else 0
-            self.progress.setValue(percent)
-            self.progress.setFormat(f"已传 {_size(done)} / {_size(total)}  ·  配对码 {state.get('code', '')}")
-            self.hint.setText("把地址粘到另一台电脑的浏览器，下载引导包后解压，双击「开始接收.bat」。"
-                              "接收期间请保持声笺打开。")
-            pending = state.get("pending_pairs") or []
-            if pending:
-                item = pending[0]
-                self.pending_token = item.get("token", "")
-                self.pending_label.setText(
-                    f"{item.get('address') or '同网段的另一台电脑'} 想接收这台电脑的模型与声音"
-                    + (f"（还有 {len(pending) - 1} 个请求在排队）" if len(pending) > 1 else ""))
-                self.allow_button.setEnabled(True)
-                self.pending_row.show()
-            else:
-                self.pending_token = ""
-                self.pending_row.hide()
-        elif phase == "error":
-            self.status.setText(state.get("error", "准备失败"))
-            self.progress.setRange(0, 100)
-            self.progress.setValue(0)
-        else:
-            self.status.setText("把程序、模型和声音直接交给同网段的另一台电脑，不必重新下载。")
-            self.detail.hide()
-        if ready or busy:
-            if not self.timer.isActive():
-                self.timer.start()
-        else:
-            self.timer.stop()
+    def open_window(self, *_):
+        from PyQt6 import sip
+        from ..pairing.window import PairingWindow
+        if self.window is None or sip.isdeleted(self.window):
+            self.window = PairingWindow(self.owner.port, self.owner.data_dir,
+                                        main_window=self.owner)
+        self.window.show()
+        self.window.raise_()
+        self.window.activateWindow()
 
     def refresh(self):
-        """Called by the settings page tick; cheap no-op until something is running."""
-        if self.state and self.state.get("phase") in ("ready", "preparing"):
-            self.poll()
+        """跟着设置页 1.8 秒的 tick 走，7 秒问一次——不另开定时器。"""
+        now = time.time()
+        if self._busy or now - self._at < 7.0:
+            return
+        self._at, self._busy = now, True
+        self.owner.call(lambda client: checked(client.get("/handoff")), self.render,
+                        lambda _message: self._done())
+
+    def _done(self):
+        self._busy = False
+
+    def render(self, state):
+        self._busy = False
+        link = state.get("link") or ("on" if state.get("phase") in ("preparing", "ready") else "off")
+        phase = state.get("phase") or "idle"
+        dispatch = state.get("dispatch") or {}
+        total = dispatch.get("total") or 0
+        done = (dispatch.get("counts") or {}).get("done", 0)
+        adopted = int((dispatch.get("returned") or {}).get("adopted") or 0)
+        peers = len(dispatch.get("peers") or [])
+        # 「交回」是收到文件，「装回」是进了作品。设置页这一行是唯一恒定可见的位置，
+        # 只报交回会让用户去作品里找不到那一段。
+        pool = f"任务 {done} / {total} 段已交回" + (f" · 装回作品 {adopted} 段" if adopted else "")
+        if phase == "preparing":
+            prepared = state.get("prepared") or {}
+            text = f"正在整理清单 · {prepared.get('done', 0)} / {prepared.get('files', 0)} 个文件"
+            if total:
+                text += " · " + pool
+        elif phase == "ready":
+            sent = state.get("sent_bytes") or 0
+            total_bytes = state.get("bytes") or 0
+            percent = min(100, int(sent * 100 / total_bytes)) if total_bytes else 0
+            devices = len(state.get("devices") or [])
+            text = (f"正在分发 · {percent}%" + (f" · {devices} 台在收" if devices else ""))
+            if total:
+                text += " · " + pool
+        elif link == "on":
+            # 只开了连接：这件事本身就是一个完整的状态，不该退回到「没在传」。
+            text = f"连接已开启 · {peers} 台从机连着" if peers else "连接已开启 · 等从机来连"
+            if total:
+                text += " · " + pool
+        elif link == "error":
+            text = "连接没开起来：" + (state.get("link_error") or "端口可能被占着")
+        elif total:
+            text = f"任务池 {pool} · 等从机来领"
+        else:
+            text = "把程序、模型与声音交给另一台电脑，或者接它的活。"
+        self.status.setText(text)

@@ -63,6 +63,11 @@ def test_settings_only_requests_the_visible_section(tmp_path, qtbot, monkeypatch
         expected_paths = [expected] if expected else []
         if section == 2:
             expected_paths.append('/settings/batch-inference')
+        if section == 3:
+            # 常规页只剩「主仆模式」那一行入口：它读 /handoff 显示「正在分发
+            # 31% / 任务 15/25 段」。资产交接与任务池的细节搬进了独立窗口，
+            # 设置页不再替它们轮询。
+            expected_paths.append("/handoff")
         assert paths == expected_paths
         assert not panel.loading
     window.close()

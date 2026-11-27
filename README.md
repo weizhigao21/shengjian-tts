@@ -152,6 +152,12 @@ cd shengjian-tts
 python -m voice_workbench serve --port 8765
 ```
 
+只开从机控制台（接主电脑派来的文本，见 [交接与分发设计](docs/HANDOFF.md#15-任务分发012voice_workbenchdispatch)）。界面上也有入口：侧栏「主仆模式」→ 选「从电脑」，或 `设置 → 常规 → 主仆模式`：
+
+```powershell
+python -m voice_workbench slave --port 8765
+```
+
 </details>
 
 ### 模型能力

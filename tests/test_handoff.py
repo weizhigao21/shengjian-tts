@@ -343,13 +343,17 @@ def test_receive_resumes_from_partial_file(running, tmp_path):
 # -- 界面 -----------------------------------------------------------------
 
 def test_handoff_controls_render_each_phase(monkeypatch):
-    """控件只负责显示状态，所以三个阶段的渲染可以直接断言。"""
+    """控件只负责显示状态，所以各阶段的渲染可以直接断言。
+
+    连接与资产是两套状态：只开连接（只派活）时地址就该能用，而清单还停在
+    `idle`。以前两者共用一个 phase，这一格根本表达不出来。
+    """
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     pytest.importorskip("PyQt6")
     from PyQt6.QtWidgets import QApplication, QWidget
 
     from voice_workbench.desktop.settings.common import SettingsComponents
-    from voice_workbench.desktop.settings.handoff import HandoffControls
+    from voice_workbench.desktop.pairing.master import MasterPanel as HandoffControls
 
     app = QApplication.instance() or QApplication([])
 
@@ -363,25 +367,133 @@ def test_handoff_controls_render_each_phase(monkeypatch):
     stub = Stub()
     control = HandoffControls(stub)
 
-    control.apply({"phase": "idle"})
+    control.apply({"link": "off", "assets": "idle"})
     assert control.detail.isHidden()
-    control.apply({"phase": "preparing"})
+    assert control.link_detail.isHidden()
+    # 只开连接：地址行该出现，资产进度块仍然藏着。
+    control.apply({"link": "on", "assets": "idle", "url": "http://192.168.1.5:9000/ABCD2345/",
+                   "code": "ABCD2345", "port": 9000})
+    assert not control.link_detail.isHidden()
+    assert control.address.text() == "http://192.168.1.5:9000/ABCD2345/"
+    assert control.detail.isHidden()
+    control.apply({"link": "on", "assets": "preparing"})
     assert not control.stop_button.isHidden()
-    control.apply({"phase": "ready", "url": "http://192.168.1.5:9000/ABCD2345/", "code": "ABCD2345",
-                   "port": 9000, "bytes": 2048, "files": 3, "sent_bytes": 512,
+    control.apply({"link": "on", "assets": "ready", "url": "http://192.168.1.5:9000/ABCD2345/",
+                   "code": "ABCD2345", "port": 9000, "bytes": 2048, "files": 3, "sent_bytes": 512,
                    "scope_label": "仅批量生成必需",
                    "pending_pairs": [{"token": "tok-1", "address": "192.168.1.9", "created": 0}]})
-    assert control.address.text() == "http://192.168.1.5:9000/ABCD2345/"
     assert "ABCD2345" in control.progress.format()
     assert control.progress.value() == 25
     # 同网段的另一台声笺广播过来时，批准权留在这台电脑上。
     assert not control.pending_row.isHidden()
     assert "192.168.1.9" in control.pending_label.text()
-    control.apply({"phase": "ready", "url": "http://192.168.1.5:9000/ABCD2345/", "code": "ABCD2345",
-                   "port": 9000, "bytes": 2048, "files": 3, "sent_bytes": 512, "pending_pairs": []})
+    control.apply({"link": "on", "assets": "ready", "url": "http://192.168.1.5:9000/ABCD2345/",
+                   "code": "ABCD2345", "port": 9000, "bytes": 2048, "files": 3, "sent_bytes": 512,
+                   "pending_pairs": []})
     assert control.pending_row.isHidden()
-    control.apply({"phase": "error", "error": "清单里的文件已消失"})
-    assert "已消失" in control.status.text()
+    control.apply({"link": "on", "assets": "error", "error": "清单里的文件已消失"})
+    assert "已消失" in control.asset_status.text()
+    control.timer.stop()
+    app.processEvents()
+
+
+def test_handoff_panel_sits_above_the_update_card():
+    """1080×720 的窗口里，设备间复制必须排在「程序更新」前面才进得了视野。
+
+    真实窗口有 1080×720 的硬下限，常规页上面还有数据目录和更新两张卡；
+    排在最后时整块面板（进度条、允许接入）都在折叠线以下 —— 用真实窗口
+    渲染出来才看得见，单独摆一块面板是看不出来的。
+    """
+    source = (Path(__file__).resolve().parents[1]
+              / "voice_workbench/desktop/settings/preferences.py").read_text(encoding="utf-8")
+    body = source.split("def _general_page")[1]
+    assert body.index("self.handoff = PairingEntry") < body.index("self.app_updates = AppUpdateControls")
+
+
+def test_pull_progress_percent_is_in_the_row_itself():
+    """百分比要写在「接收」这一行：进度条本身在更下面，笔记本上要滚才看得见。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtWidgets import QApplication, QWidget
+
+    from voice_workbench.desktop.settings.common import SettingsComponents
+    from voice_workbench.desktop.pairing.receive import ReceivePanel
+
+    app = QApplication.instance() or QApplication([])
+
+    class Stub(QWidget, SettingsComponents):
+        def __init__(self):
+            super().__init__()
+            self.owner = type("Owner", (), {"url": "http://127.0.0.1:1", "data_dir": Path(".")})()
+            self.owner.call = lambda *args, **kwargs: None
+
+    # 留住父控件：它是局部变量，被回收时 Qt 会连带删掉子控件。
+    stub = Stub()
+    control = ReceivePanel(stub)
+    control.pull_apply({"phase": "transferring", "bytes": 1000, "done_bytes": 480,
+                        "files_total": 10, "files_done": 4, "speed": 1024 * 1024,
+                        "eta": 30, "current": "models/x/model.gguf"})
+    text = control.pull_status.text()
+    assert text.startswith("48%"), text
+    assert "正在接收" in text and "model.gguf" in text
+    assert control.pull_progress.value() == 48
+
+    control.pull_apply({"phase": "done", "result": {"downloaded": 3, "skipped": 1}})
+    assert control.pull_status.text().startswith("100%")
+
+    control.pull_apply({"phase": "error", "error": "对方关机了"})
+    assert "对方关机了" in control.pull_status.text()
+
+    control.pull_timer.stop()
+    app.processEvents()
+
+
+def test_handoff_panel_scrolls_itself_into_view():
+    """请求进来时面板自己滚过去，否则「允许接入」在折叠线以下，看着像没反应。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtWidgets import QApplication, QFrame, QScrollArea, QVBoxLayout, QWidget
+
+    from voice_workbench.desktop.settings.common import SettingsComponents
+    from voice_workbench.desktop.pairing.master import MasterPanel as HandoffControls
+
+    app = QApplication.instance() or QApplication([])
+
+    class Stub(QWidget, SettingsComponents):
+        def __init__(self):
+            super().__init__()
+            self.owner = type("Owner", (), {"url": "http://127.0.0.1:1", "data_dir": Path(".")})()
+            self.owner.call = lambda *args, **kwargs: None
+
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    page = QWidget()
+    layout = QVBoxLayout(page)
+    filler = QFrame()
+    filler.setFixedHeight(900)
+    layout.addWidget(filler)
+    control = HandoffControls(Stub())
+    layout.addWidget(control)
+    scroll.setWidget(page)
+    scroll.resize(820, 300)
+    scroll.show()
+    app.processEvents()
+    assert scroll.verticalScrollBar().value() == 0
+
+    control.apply({"link": "on", "assets": "ready", "url": "http://192.168.1.5:9000/ABCD2345/",
+                   "code": "ABCD2345", "port": 9000, "bytes": 2048, "files": 3, "sent_bytes": 0,
+                   "requests": [{"token": "tok-7", "address": "192.168.1.9", "created": 0}]})
+    for _ in range(3):
+        app.processEvents()
+
+    bar = scroll.verticalScrollBar()
+    assert bar.value() > 0, "面板没有把自己滚进视野"
+    viewport = scroll.viewport()
+    top = control.pending_row.mapTo(viewport, control.pending_row.rect().topLeft()).y()
+    bottom = control.pending_row.mapTo(viewport, control.pending_row.rect().bottomLeft()).y()
+    assert 0 <= top and bottom <= viewport.height(), (top, bottom, viewport.height())
+
+    control.timer.stop()
     app.processEvents()
 
 
@@ -394,13 +506,123 @@ def test_status_reports_discovery_and_pending_pairs(running):
     assert state.status()["pending_pairs"][0]["address"] == "192.168.1.9"
 
 
+# -- 接入通道（HTTP） -----------------------------------------------------
+
+def _http(port, path, body=None, method="GET"):
+    url = f"http://127.0.0.1:{port}{path}"
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(url, data=data, method=method,
+                                     headers={"Content-Type": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=10) as response:
+        return json.loads(response.read().decode() or "{}")
+
+
+def test_request_channel_turns_an_announcement_into_an_approvable_object(running):
+    """从端点「接收」之后，主端立刻能看到这条请求；批准之后码只给一次。
+
+    以前授权是一问一答的 UDP：丢了就没有第二次，主端拒绝也只能等超时。
+    现在请求在主端是个有状态的对象，两端看到的是同一件事。
+    """
+    state, status = running
+    port = status["port"]
+    answer = _http(port, "/request", {"token": "tok-http", "label": "192.168.31.48（STUDIO）"}, "POST")
+    assert answer["state"] == "pending"
+
+    pending = state.status()["requests"]
+    assert [item["token"] for item in pending] == ["tok-http"]
+    assert "STUDIO" in pending[0]["label"]
+
+    assert _http(port, "/request/tok-http")["state"] == "pending"
+    assert state.pairs.approve("tok-http")
+    approved = _http(port, "/request/tok-http")
+    assert approved["state"] == "approved" and approved["code"] == status["code"]
+    assert _http(port, "/request/tok-http")["code"] == "", "配对码只能交出去一次"
+
+
+def test_denied_request_is_reported_instead_of_waiting_for_a_timeout(running):
+    state, status = running
+    _http(status["port"], "/request", {"token": "tok-denied", "label": "192.168.31.9"}, "POST")
+    assert state.pairs.deny("tok-denied")
+    assert _http(status["port"], "/request/tok-denied")["state"] == "denied"
+
+
+def test_announcement_and_http_request_are_the_same_entry(running):
+    """发现层登记的令牌与 HTTP 申请带的令牌必须是同一条。
+
+    两端各记一份就会出现「界面上批准了，从端还在等」——这正是 0.10 的老问题。
+    """
+    state, status = running
+    state.pairs.register("tok-shared", "192.168.31.48", "192.168.31.48（STUDIO）")
+    _http(status["port"], "/request",
+          {"token": "tok-shared", "label": "192.168.31.48（STUDIO）"}, "POST")
+    pending = state.status()["requests"]
+    assert [item["token"] for item in pending] == ["tok-shared"]
+
+
+def test_health_and_manifest_are_reachable_where_they_should_be(running):
+    """健康检查不需要配对码；清单必须带码。这条边界写死在这里。"""
+    import urllib.error
+
+    _state, status = running
+    health = _http(status["port"], "/health")
+    assert health["ok"] is True and health["protocol"] >= 2
+
+    with pytest.raises(urllib.error.HTTPError) as caught:
+        _http(status["port"], "/manifest.json")
+    assert caught.value.code == 403, "没有码就不该拿到清单"
+
+
+def test_file_key_and_index_reach_the_same_bytes(running):
+    """v2 用稳定键寻址，v1 用下标；两者必须指向同一个文件。"""
+    state, status = running
+    index = next(i for i, entry in enumerate(state.entries) if entry["rel"] == "config.json")
+    key = handoff_server.file_key(state.entries[index]["id"])
+    base = f"http://127.0.0.1:{status['port']}/{status['code']}"
+
+    def fetch(path):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(base + path, timeout=10) as response:
+            return response.read()
+
+    assert fetch(f"/file/{key}") == fetch(f"/file/{index}")
+
+
+def test_diagnostics_answers_the_questions_users_actually_ask(running):
+    """「地址为什么是这个」「发现起来没有」——自检要能直接回答。"""
+    state, status = running
+    state.note("测试事件")
+    snapshot = state.diagnostics()
+    assert snapshot["protocol"] >= 2
+    assert snapshot["machine_id"] and snapshot["hostname"]
+    assert snapshot["addresses"], "至少给一个可用地址"
+    assert isinstance(snapshot["excluded"], list)
+    assert "198.18.0.1" not in snapshot["addresses"], "TUN 地址永远不该被当成可用地址"
+    assert snapshot["udp"]["port"] > 0
+    assert snapshot["session"]["phase"] == "ready"
+    assert any("测试事件" in item["text"] for item in snapshot["events"])
+
+
+def test_credential_must_match_the_manifest_entry(tmp_path):
+    """断点凭证绑清单：清单换了、文件在主端更新了，这段 .part 就不能再用。"""
+    receiver = handoff_client.Receiver("http://127.0.0.1:1/x", tmp_path, tmp_path)
+    entry = {"id": "data/a.bin", "rel": "a.bin", "target": "data", "size": 4,
+             "sha256": "a" * 64}
+    partial = tmp_path / "a.bin.part"
+    partial.write_bytes(b"abcd")
+    receiver._save_credential(partial, entry)
+    assert receiver._load_credential(partial, entry) == "a" * 64
+    assert receiver._load_credential(partial, {**entry, "sha256": "b" * 64}) == ""
+    assert receiver._load_credential(partial, {**entry, "size": 5}) == ""
+
+
 def test_allow_posts_the_token_of_the_request_on_screen(monkeypatch):
     """「允许」必须带界面上那一台的令牌，否则批准的是别人。"""
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     pytest.importorskip("PyQt6")
     from PyQt6.QtWidgets import QApplication, QWidget
 
-    from voice_workbench.desktop.settings import handoff as handoff_ui
+    from voice_workbench.desktop.pairing import master as handoff_ui
     from voice_workbench.desktop.settings.common import SettingsComponents
 
     app = QApplication.instance() or QApplication([])
@@ -411,18 +633,297 @@ def test_allow_posts_the_token_of_the_request_on_screen(monkeypatch):
         def post(self, path, json=None):
             return path
 
+        def get(self, path):
+            # 控件有个 1.2 秒的轮询定时器；测试结束时它可能还没停，缺这个方法
+            # 会在后来的某个测试里从 Qt 事件循环里炸出来，看起来像别人的错。
+            return {"phase": "idle"}
+
     class Stub(QWidget, SettingsComponents):
         def __init__(self):
             super().__init__()
             self.owner = type("Owner", (), {"url": "http://127.0.0.1:1", "data_dir": Path(".")})()
             self.owner.call = lambda action, success=None, failure=None: called.append(action(FakeClient()))
 
-    control = handoff_ui.HandoffControls(Stub())
+    control = handoff_ui.MasterPanel(Stub())
     control.apply({"phase": "ready", "url": "", "code": "ABCD2345", "port": 1, "bytes": 1, "files": 1,
                    "sent_bytes": 0,
                    "pending_pairs": [{"token": "tok-9", "address": "10.0.0.2", "created": 0}]})
     control.allow()
-    assert called == ["/handoff/pair/tok-9/approve"]
+    assert called == ["/handoff/requests/tok-9/approve"]
     control.deny()
-    assert called[-1] == "/handoff/pair/tok-9/deny"
+    assert called[-1] == "/handoff/requests/tok-9/deny"
+    control.timer.stop()
     app.processEvents()
+
+
+def test_complete_part_is_settled_without_asking_for_more(running, tmp_path, monkeypatch):
+    """上次收完只差改名（目标被占用）时，不能再用 Range 去问 —— 那只会得到 416。"""
+    import hashlib
+
+    state, status = running
+    index = next(i for i, entry in enumerate(state.entries) if entry["rel"] == "audio/out.wav")
+    entry, source = state.entries[index], state.sources[index]
+    target_data = tmp_path / "slave" / "data"
+    target = target_data / entry["rel"]
+    target.parent.mkdir(parents=True)
+    payload = source.read_bytes()
+    target.with_name(target.name + ".part").write_bytes(payload)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("完整的分片不该再发请求")
+
+    monkeypatch.setattr(handoff_client, "_get", refuse)
+    receiver = handoff_client.Receiver(f"http://127.0.0.1:{status['port']}/{status['code']}",
+                                       target_data, tmp_path / "slave" / "install")
+    assert receiver.download(entry, index) is True
+    assert target.read_bytes() == payload
+    assert hashlib.sha256(target.read_bytes()).hexdigest() == entry["sha256"]
+
+
+def test_busy_target_is_parked_and_swapped_in_on_next_start(tmp_path, monkeypatch):
+    """目标文件被本机声笺占着（tasks.sqlite3）时收成 .incoming，下次启动换上。"""
+    from voice_workbench.data_paths import apply_incoming
+
+    payload = b"sqlite-bytes"
+    target = tmp_path / "data" / "tasks.sqlite3"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"old")
+    entry = {"id": "data/tasks.sqlite3", "rel": "tasks.sqlite3", "target": "data",
+             "size": len(payload), "sha256": __import__("hashlib").sha256(payload).hexdigest()}
+    receiver = handoff_client.Receiver("http://127.0.0.1:1/x", tmp_path / "data", tmp_path / "install")
+    partial = target.with_name(target.name + ".part")
+    partial.write_bytes(payload)
+
+    real_replace = os.replace
+
+    def busy(src, dst):
+        if Path(dst).name == "tasks.sqlite3":
+            raise PermissionError(5, "拒绝访问。")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(handoff_client.os, "replace", busy)
+    assert receiver._settle(partial, target, entry) is True
+    assert receiver.parked == ["tasks.sqlite3"]
+    assert (tmp_path / "data" / "tasks.sqlite3.incoming").read_bytes() == payload
+    assert target.read_bytes() == b"old", "正在用的库不能被就地覆盖"
+
+    monkeypatch.undo()
+    assert apply_incoming(tmp_path / "data")
+    assert target.read_bytes() == payload
+    assert not (tmp_path / "data" / "tasks.sqlite3.incoming").exists()
+
+
+def test_pull_runs_end_to_end_through_the_local_api(running, tmp_path):
+    """被控端在界面里点一下就能拉：不走浏览器，也不需要 bat。"""
+    from voice_workbench.handoff import pull as handoff_pull
+
+    _state, status = running
+    state = handoff_pull.PullState(tmp_path / "slave" / "data", tmp_path / "slave" / "install")
+    state.start(host="127.0.0.1", port=status["port"], code=status["code"])
+    deadline = time.time() + 60
+    while time.time() < deadline and state.status()["phase"] in (
+            "discovering", "waiting", "checking", "transferring", "verifying", "applying"):
+        time.sleep(0.05)
+    final = state.status()
+    assert final["phase"] == "done", final.get("error")
+    assert final["result"]["downloaded"] > 0
+    assert (tmp_path / "slave" / "data" / "config.json").is_file()
+    assert final["done_bytes"] == final["bytes"]
+
+
+def test_pending_request_raises_a_banner_once_per_peer(monkeypatch):
+    """主电脑不靠用户去翻设置页：有申请就在页头挂一条提示，同一个对方只问一次。
+
+    以前这里是 QMessageBox：它会挡住整个界面，自动化测试也会挂在一个没人点的
+    对话框上。现在换成非模态提示条，行为不变但不再阻塞。
+    """
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtWidgets import QApplication, QLabel, QMessageBox, QWidget
+
+    from voice_workbench.desktop.layout.workspace import UiLayout
+
+    app = QApplication.instance() or QApplication([])
+    posted = []
+
+    class Banner(QWidget):
+        def __init__(self):
+            super().__init__()
+            self.shown = False
+
+        def show(self):
+            self.shown = True
+
+        def hide(self):
+            self.shown = False
+
+    class Stub(QWidget):
+        def __init__(self):
+            super().__init__()
+            self.handoff_asked = {}
+            self.handoff_token = ""
+            self.handoff_banner = Banner()
+            self.handoff_banner_text = QLabel("")
+
+        def call(self, action, success=None, failure=None):
+            posted.append(action)
+
+    stub = Stub()
+
+    def refuse_modal(self):
+        raise AssertionError("不该再用模态框：它会卡住界面和测试")
+
+    monkeypatch.setattr(QMessageBox, "exec", refuse_modal)
+    state = {"requests": [{"token": "tok-7", "address": "192.168.31.9", "created": 0}]}
+    UiLayout.handoff_prompt(stub, state)
+    assert stub.handoff_banner.shown, "有申请就该挂出提示条"
+    assert "192.168.31.9" in stub.handoff_banner_text.text()
+    assert stub.handoff_token == "tok-7"
+
+    UiLayout.handoff_prompt(stub, state)
+    assert stub.handoff_banner.shown
+
+    # 对端每秒重问一次、每次换新令牌：换令牌不等于换了人，不该再弹
+    rotated = {"requests": [{"token": "tok-8", "address": "192.168.31.9", "created": 0}]}
+    UiLayout.handoff_prompt(stub, rotated)
+    assert stub.handoff_token == "tok-7", "令牌轮换不该覆盖正在等的那条"
+
+    other = {"requests": [{"token": "tok-9", "address": "192.168.31.47", "created": 0}]}
+    UiLayout.handoff_prompt(stub, other)
+    assert stub.handoff_token == "tok-9", "换了另一台电脑还是要问"
+
+    UiLayout.handoff_decide(stub, "tok-9", "approve")
+    assert len(posted) == 1, "点完才发请求"
+    assert not stub.handoff_banner.shown, "决定之后提示条要收起来"
+    # 老界面传进来的是 QMessageBox 的返回值，这条路径也要继续认。
+    UiLayout.handoff_decide(stub, "tok-7", QMessageBox.StandardButton.Yes.value)
+    assert len(posted) == 2
+    app.processEvents()
+
+
+# -- 分阶段、直连、过期与手填地址 -----------------------------------------
+
+@pytest.mark.parametrize("text,expected", [
+    ("http://192.168.1.5:9000/ABCD2345/", ("192.168.1.5", 9000, "ABCD2345")),
+    ("192.168.1.5:9000/ABCD2345", ("192.168.1.5", 9000, "ABCD2345")),
+    ("192.168.1.5:9000", ("192.168.1.5", 9000, "")),
+    ("192.168.1.5", ("192.168.1.5", 0, "")),
+    ("  http://10.0.0.2:8123/ZZZ/  ", ("10.0.0.2", 8123, "ZZZ")),
+    ("", ("", 0, "")),
+])
+def test_parse_address_accepts_what_the_other_pc_shows(text, expected):
+    """主端地址行显示的就是整条 URL，用户会整行复制过来。"""
+    assert handoff_client.parse_address(text) == expected
+
+
+def test_receive_reports_checking_before_transferring(running, tmp_path):
+    """核对本机已有文件要读一遍全部字节，不能算作「正在接收」。
+
+    混在 transferring 里，界面会显示一个不动的 0% —— 两台电脑看起来都卡住了。
+    """
+    _state, status = running
+    phases = []
+    handoff_client.receive(
+        f"http://127.0.0.1:{status['port']}/{status['code']}",
+        tmp_path / "slave-phases" / "data", tmp_path / "slave-phases" / "install",
+        rewrite=False, on_phase=phases.append)
+    assert "checking" in phases and "transferring" in phases
+    assert phases.index("checking") < phases.index("transferring"), phases
+    assert phases[-1] == "verifying", phases
+
+
+def test_status_uses_the_precomputed_size_map(running):
+    """status() 被每秒调用，不该每次都按 4.8 万个条目重建尺寸字典。"""
+    state, _status = running
+    with state.lock:
+        state.sizes = {"a": 100, "b": 5}
+        state.sent = {"a": 900, "b": 2, "c": 7}
+    # a 被钳到尺寸 100；b 用真实值；c 没有尺寸记录就按原值。
+    assert state.status()["sent_bytes"] == 100 + 2 + 7
+
+
+def test_stale_device_stops_counting_as_present(running, monkeypatch):
+    """关掉的那台电脑不该永远挂在「N 台设备正在收」里。"""
+    state, _status = running
+    state.touch("192.168.1.9", "旧电脑")
+    assert state.status()["devices"], "刚连上的设备要能看见"
+    monkeypatch.setattr(handoff_server, "DEVICE_TTL", 0.01)
+    time.sleep(0.05)
+    assert state.status()["devices"] == []
+    assert state.status()["clients"] == 0
+
+
+def test_manual_address_reaches_pull_without_udp():
+    """手填地址必须绕开广播：UDP 被防火墙挡掉时，这是唯一还通的路。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtWidgets import QApplication, QWidget
+
+    from voice_workbench.desktop.settings.common import SettingsComponents
+    from voice_workbench.desktop.pairing.receive import ReceivePanel
+
+    app = QApplication.instance() or QApplication([])
+
+    class Stub(QWidget, SettingsComponents):
+        def __init__(self):
+            super().__init__()
+            self.owner = type("Owner", (), {"url": "http://127.0.0.1:1", "data_dir": Path(".")})()
+            self.owner.call = lambda *args, **kwargs: None
+
+    # 留住父控件：它是局部变量，被回收时 Qt 会连带删掉子控件。
+    stub = Stub()
+    control = ReceivePanel(stub)
+    calls = []
+    control._pull = lambda *args, **kwargs: calls.append(args)
+
+    control.manual_input.setText("192.168.1.5:9000/ABCD2345")
+    control.pull_manual()
+    assert calls == [("192.168.1.5", 9000, "ABCD2345")], calls
+
+    # 少了端口就说不清怎么改，而不是拿 0 去连一个不存在的服务。
+    control.manual_input.setText("192.168.1.5")
+    control.pull_manual()
+    assert len(calls) == 1, "没有端口不该发起连接"
+    assert "端口" in control.pull_status.text()
+
+    # PyQt 的 clicked(bool) 会把这个 False 送进槽里；它不能顶到 host 上，
+    # 否则「从另一台电脑接收」会拿 False 当地址去连。
+    control.pull_start(False)
+    assert calls[-1] == (), calls[-1]
+    control.pull_timer.stop()
+    app.processEvents()
+
+
+def test_pull_with_host_and_port_skips_discovery(running, tmp_path, monkeypatch):
+    """给了地址就不发广播；没有配对码时改走 HTTP 申请，仍不碰 UDP。"""
+    from voice_workbench.handoff import pull as handoff_pull
+
+    _state, status = running
+    monkeypatch.setattr(handoff_pull, "find_target",
+                        lambda *a, **k: pytest.fail("手填地址时不该走广播发现"))
+    monkeypatch.setattr(handoff_pull, "request_access",
+                        lambda *a, **k: {"state": "approved"})
+    monkeypatch.setattr(handoff_pull, "access_state", lambda *a, **k: {"code": status["code"]})
+
+    state = handoff_pull.PullState(tmp_path / "manual" / "data", tmp_path / "manual" / "install")
+    state.start(host="127.0.0.1", port=status["port"], code="")
+    deadline = time.time() + 60
+    while time.time() < deadline and state.status()["phase"] in (
+            "discovering", "waiting", "checking", "transferring", "verifying", "applying"):
+        time.sleep(0.05)
+    final = state.status()
+    assert final["phase"] == "done", final.get("error")
+    assert final["result"]["downloaded"] > 0
+
+
+def test_source_run_offers_no_program_package(tmp_path):
+    """源码运行没有 声笺.exe，就不该给出一个里面全是 404 的引导包。"""
+    data = tmp_path / "src-run" / "data"
+    data.mkdir(parents=True)
+    state = handoff_server.HandoffState(data, None, "0.7.81")
+    state.start("batch")
+    try:
+        status = until_ready(state)
+        assert status["package"] == "", status["package"]
+    finally:
+        state.stop()

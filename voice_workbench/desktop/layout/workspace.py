@@ -1,13 +1,15 @@
 """UiLayout responsibilities, composed by the owning Qt widget."""
 from __future__ import annotations
-from PyQt6.QtCore import Qt, QSize
+import time
+from PyQt6.QtCore import Qt, QSize, QTimer
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
-    QFrame, QVBoxLayout, QAbstractItemView, QGraphicsDropShadowEffect, QHBoxLayout, QHeaderView, QLabel, QStackedWidget,
-    QWidget,
+    QFrame, QMessageBox, QVBoxLayout, QAbstractItemView, QGraphicsDropShadowEffect, QHBoxLayout, QHeaderView, QLabel,
+    QStackedWidget, QWidget,
 )
 from ... import __version__
 from ...ui import application_icon, STYLE, ElidedLabel, RecentTasks, button, label
+from ..api_client import checked
 from .generation import GenerationLayout
 from .player import PlayerLayout
 from .workflow import WorkflowLayout
@@ -55,6 +57,12 @@ class UiLayout(GenerationLayout, PlayerLayout, WorkflowLayout):
             control.setFixedHeight(34)
             self.nav_buttons.append(control)
             nav.addWidget(control)
+        # 单独一钮：它不是第 5 个页签，点开的是另一个窗口，所以不进 nav_buttons
+        # ——那个列表的下标就是页签下标，混进去会让「设置」指到别处。
+        nav.addSpacing(4)
+        self.pairing_button = button("主仆模式", self.open_pairing, "link", "nav")
+        self.pairing_button.setFixedHeight(34)
+        nav.addWidget(self.pairing_button)
         nav.addSpacing(18)
         nav.addWidget(label("最近作品", "groupTitle"))
         nav.addSpacing(6)
@@ -113,6 +121,25 @@ class UiLayout(GenerationLayout, PlayerLayout, WorkflowLayout):
         self.inference_status = InferenceStatus()
         header.addWidget(self.inference_status, 1)
         main.addWidget(self.workspace_header)
+        # 另一台电脑申请接入时的提示条：贴在页头下面，不挡操作，也不阻塞
+        # 无人值守的界面（模态框曾经让整套测试挂在一个没人点的对话框上）。
+        self.handoff_token = ""
+        self.handoff_banner = QFrame()
+        self.handoff_banner.setObjectName("handoffBanner")
+        banner = QHBoxLayout(self.handoff_banner)
+        banner.setContentsMargins(24, 10, 24, 10)
+        banner.setSpacing(12)
+        self.handoff_banner_text = label("", "hint")
+        self.handoff_banner_text.setWordWrap(True)
+        banner.addWidget(self.handoff_banner_text, 1)
+        banner.addWidget(button("允许接收",
+                                lambda: self.handoff_decide(self.handoff_token, "approve"),
+                                "check", "primary"))
+        banner.addWidget(button("拒绝",
+                                lambda: self.handoff_decide(self.handoff_token, "deny"),
+                                "close", "ghost"))
+        self.handoff_banner.hide()
+        main.insertWidget(1, self.handoff_banner)
         self.tabs = QStackedWidget()
         # Connect after all pages exist.
         main.addWidget(self.tabs, 1)
@@ -144,6 +171,73 @@ class UiLayout(GenerationLayout, PlayerLayout, WorkflowLayout):
         self.statusBar().messageChanged.connect(self.show_toast)
         self.sync_navigation(0)
         self.text_edit.setFocus()
+        # 另一台电脑广播找过来时主动问一句。只靠设置页那一行不够：
+        # 用户多半停在工作台，不会正好翻到「局域网分发」。
+        self.handoff_asked = {}
+        self.handoff_timer = QTimer(self)
+        self.handoff_timer.setInterval(3000)
+        self.handoff_timer.timeout.connect(self.watch_handoff)
+        self.handoff_timer.start()
+
+    def open_pairing(self, *_):
+        """一个入口：窗口里再选「主电脑 / 从电脑」，不在这里预先判断角色。"""
+        from PyQt6 import sip
+        from ..pairing.window import PairingWindow
+        window = getattr(self, "pairing_window", None)
+        if window is None or sip.isdeleted(window):
+            self.pairing_window = PairingWindow(self.port, self.data_dir, main_window=self)
+        self.pairing_window.show()
+        self.pairing_window.raise_()
+        self.pairing_window.activateWindow()
+
+    def watch_handoff(self):
+        if not getattr(self, "ready", False) or not getattr(self, "url", ""):
+            return
+        self.call(lambda client: checked(client.get("/handoff")),
+                  self.handoff_prompt, lambda error: None)
+
+    def handoff_prompt(self, state):
+        pending = state.get("requests") or state.get("pending_pairs") or []
+        if not pending:
+            self.handoff_banner.hide()
+            return
+        item = pending[0]
+        token = item.get("token") or ""
+        if not token:
+            return
+        other = item.get("label") or item.get("address") or "同网段的另一台电脑"
+        # 按「人」去重而不是按令牌：对端找不到主电脑时每秒重问一次、每次都换新令牌，
+        # 按令牌去重会一秒弹一个窗。
+        now = time.time()
+        last = self.handoff_asked.get(other)
+        if last is not None and now - last < 45:
+            return
+        self.handoff_asked[other] = now
+        # 非模态的页内提示条：模态框会挡住整个界面（自动化测试也会挂在一个
+        # 没人点的对话框上），而且用户多半正在别的页签里干活。
+        self.handoff_token = token
+        self.handoff_banner_text.setText(f"{other} 想接收这台电脑的模型与声音")
+        self.handoff_banner.show()
+
+    def handoff_decide(self, token, choice):
+        if choice in ("approve", "deny"):
+            pass
+        elif choice == QMessageBox.StandardButton.Yes.value:
+            choice = "approve"
+        else:
+            choice = "deny"
+        # 提示条一收就走，不解释一句的话，用户看到的就是「点完什么都没发生」。
+        who = self.handoff_banner_text.text().split(" 想接收")[0] or "对方"
+        self.handoff_banner.hide()
+        self.handoff_token = ""
+        def done(_):
+            if choice == "approve":
+                self.statusBar().showMessage(
+                    f"已允许 {who} 接入，进度在「设置 → 常规 → 设备间复制」", 6000)
+            else:
+                self.statusBar().showMessage(f"已拒绝 {who} 的接入请求", 4000)
+        self.call(lambda client: checked(client.post(f"/handoff/requests/{token}/{choice}")),
+                  done, lambda error: self.statusBar().showMessage("授权没有送到：" + str(error), 6000))
 
     @staticmethod
     def configure_table(table):
