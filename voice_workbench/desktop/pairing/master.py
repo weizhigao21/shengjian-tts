@@ -18,7 +18,7 @@ import time
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import (
-    QComboBox, QHBoxLayout, QProgressBar, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QHBoxLayout, QProgressBar, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from ...handoff.manifest import SCOPES
@@ -124,6 +124,17 @@ class MasterPanel(QWidget):
         self.dispatch_button = button("派发当前作品", self.dispatch_plan, "import")
         self.pool_card = settings_group([settings_row(
             "任务池", self.dispatch_label, (self.dispatch_button,))])
+        # 自动派发：双语工作流提交即分流，不用手动打开作品点派发。勾选状态
+        # 跟着一秒一次的 /handoff 轮询走，**不发单独的请求**——测试与离线
+        # 场景里的假客户端只会返回裸 dict，`checked()` 收到就炸；轮询也不该
+        # 多一次往返。用户刚点过的 2.5 秒内不回写，否则轮询把勾抹掉。
+        self.auto_check = QCheckBox("新作品自动派发给在线从机")
+        self.auto_check.setToolTip(
+            "开启后，连接开着时新提交的作品会按从机音色自动分流：从机算得来的片段"
+            "进任务池，其余留在本机照常生成。清空任务池会把已派出的片段还给本机。")
+        self.auto_check.toggled.connect(self.set_auto)
+        self.auto_until = 0.0
+        self.pool_card.layout().addWidget(self.auto_check)
         layout.addWidget(self.pool_card)
 
         # -- ③ 已连的设备 --------------------------------------------------
@@ -254,6 +265,14 @@ class MasterPanel(QWidget):
     def poll(self):
         self.owner.call(lambda client: checked(client.get("/handoff")), self.apply, lambda error: None)
 
+    # -- 自动派发 ----------------------------------------------------------
+    def set_auto(self, enabled):
+        # 勾先落地、请求后发：宽限期内轮询不回写，界面不会闪回旧值。
+        # 参数不能叫 `checked`——那会遮住上面导入的 checked() 响应解包函数。
+        self.auto_until = time.time() + 2.5
+        action = lambda client: checked(client.put("/settings/dispatch", json={"auto": bool(enabled)}))
+        self.owner.call(action, lambda value: None, lambda message: None)
+
     def copy(self):
         QGuiApplication.clipboard().setText(self.address.text())
         self.hint.setText("地址已复制。坐到那台电脑前，打开「主仆模式 → 从电脑」，"
@@ -357,6 +376,11 @@ class MasterPanel(QWidget):
         returned = snapshot.get("returned") or {}
         adopted = int(returned.get("adopted") or 0)
         skipped = int(returned.get("skipped") or 0)
+        if time.time() >= self.auto_until:
+            # 轮询带回来的勾选状态。宽限期内跳过：用户刚点的选择还在路上。
+            self.auto_check.blockSignals(True)
+            self.auto_check.setChecked(bool(snapshot.get("auto")))
+            self.auto_check.blockSignals(False)
         if not total:
             # 没派过活：这一行是「下一步做什么」，不是空状态。
             self.dispatch_label.setText("还没有派过活。从主界面打开一个作品，点这里派发。")

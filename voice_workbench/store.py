@@ -376,6 +376,21 @@ class Store:
                                      (int(paused), job_id, generation))
             return bool(cursor.rowcount)
 
+    def pause_segments(self, job_id, idxs, paused):
+        """只暂停指定片段（自动派发用）：本地队列按 queue_paused=0 取活，会跳过它们。
+
+        为什么不复用 pause_generation：那个按整个 generation 暂停，会把留在本地的
+        段（从机缺音色、多音色对白）一起停掉。这里精确到 idx，本地照常算自己那份。
+        """
+        idxs = [int(idx) for idx in (idxs or [])]
+        if not idxs:
+            return 0
+        with self.lock, self.db:
+            cursor = self.db.executemany(
+                """UPDATE segments SET queue_paused=? WHERE job_id=? AND idx=? AND status='queued'""",
+                [(int(paused), job_id, idx) for idx in idxs])
+            return cursor.rowcount
+
     def generation_progress(self, job_id, generation, pending=False):
         """Compact completion feed; never deserialize all voice/model snapshots.
 

@@ -132,8 +132,31 @@ class Manager(BatchExecution, InferenceTelemetry):
             else:
                 job_id = self.store.create(title, voice, fingerprint, segments, script, provenance, workflow_key,
                                            record_only, delivery_ack, script_mentions, editor_state)
+            self._auto_dispatch(job_id)
             self.wake.set()
         return job_id
+
+    def _auto_dispatch(self, job_id):
+        """连接开着时把从机能做的片段自动推进池子（`dispatch.auto`）。
+
+        在 `with self.lock` 里调用不是随手的：本地队列取活也走这把锁，暂停
+        （`queue_paused=1`）必须发生在队列有机会看到这些片段之前。分流失败
+        不打断提交——自动派发是加法，不是前提。
+        """
+        try:
+            from .dispatch.auto import dispatch_submission
+            dispatch_submission(self, self.store.get(job_id))
+        except Exception as exc:          # noqa: BLE001 - 分流坏了不能连累本地生成
+            print(f"[dispatch] auto 分流失败，本单回本地生成: {exc}", flush=True)
+
+    def resume_dispatched(self, mapping):
+        """池子清空了：被派走的片段取消暂停，本地队列把它们捡起来。
+
+        `mapping` 来自 `hub.dispatched_items()`（清空前抓的快照）。只解除
+        `queued` 段的暂停——已经算完的、被用户单独标记的都不动。
+        """
+        from .dispatch.auto import resume_dispatched
+        return resume_dispatched(self, mapping)
 
     def cancel(self, job_id, generation=None):
         with self.lock:

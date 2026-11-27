@@ -138,6 +138,21 @@ class ConfigStore:
         """Cut the model's lead-in silence; only an explicit false disables it."""
         return self.read().get("trim_silence") is not False
 
+    def dispatch_settings(self):
+        """派活相关配置（auto / chunk / protocol…），没有就给空字典。"""
+        value = self.read().get("dispatch")
+        return value if isinstance(value, dict) else {}
+
+    def dispatch_auto(self):
+        """新提交的片段自动派给在线从机。默认关：开连接不等于愿意把活都交出去。"""
+        return self.dispatch_settings().get("auto") is True
+
+    def save_dispatch(self, patch):
+        """合并进 dispatch 段——只写传入的键，别的（protocol/chunk）原样保留。"""
+        with self.lock:
+            merged = {**self.dispatch_settings(), **{k: v for k, v in patch.items() if v is not None}}
+            atomic_json(self.path, {**self.read(), "dispatch": merged})
+
     def voices(self):
         value = self.read()
         voices = value["voices"]

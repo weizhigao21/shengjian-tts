@@ -78,8 +78,11 @@ def dispatch_plan(body: dict, request: Request):
 @router.post("/handoff/dispatch/clear")
 def dispatch_clear(request: Request):
     m = manager(request)
+    # 清空前抓快照：清了就不知道哪些片段曾被池子占着（它们被暂停了本地取活）。
+    mapping = m.handoff.hub.dispatched_items()
     m.handoff.hub.clear()
-    return {"dispatch": m.handoff.hub.snapshot()}
+    resumed = m.resume_dispatched(mapping)
+    return {"dispatch": m.handoff.hub.snapshot(), "resumed": resumed}
 
 
 # -- 自测 -------------------------------------------------------------------

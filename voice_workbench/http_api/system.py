@@ -28,6 +28,22 @@ def set_performance(body: PerformanceSettings, request: Request):
     return manager(request).set_performance(body.model_dump())
 
 
+@router.get("/settings/dispatch")
+def dispatch_settings(request: Request):
+    value = manager(request).config.dispatch_settings()
+    return {"auto": value.get("auto") is True, "chunk": value.get("chunk")}
+
+
+@router.put("/settings/dispatch")
+def set_dispatch_settings(body: dict, request: Request):
+    """自动派发的开关。只收 `auto`：chunk/protocol 等仍归配置文件管。"""
+    m = manager(request)
+    if "auto" in body:
+        m.config.save_dispatch({"auto": bool(body.get("auto"))})
+    value = m.config.dispatch_settings()
+    return {"auto": value.get("auto") is True, "chunk": value.get("chunk")}
+
+
 @router.post("/engine/release")
 def release(request: Request):
     m = manager(request)

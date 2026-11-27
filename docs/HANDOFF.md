@@ -819,6 +819,42 @@ hub.plan(50 条) → hub.claim → ManagerRuntime.submit → 本机队列 / 批�
 - 守卫：`tests/test_dispatch_v3.py`——缺省与越界、重排只给缺的那条、收齐即关单、
   从机交回好的那几条且第二次只提交失败的那条、界面与接口都不许再写死 1。
 
+### 15.13 自动分流：提交即进池子（0.18.2，`dispatch/auto.py`）
+
+**问题**：双语工作流走 `POST /jobs` → `manager.submit` → 本地推理队列，从来不经过
+派活池；池子的唯一入口是「派发当前作品」按钮，而工作流的作品不在界面上——
+从机干看着，主电脑独自算完 129 段。
+
+**分流规则**（`dispatch_submission`，四道门槛，任何一道不过整单回本地）：
+
+| 门槛 | 判据 | 为什么 |
+|---|---|---|
+| 开关 | `dispatch.auto is True`（默认关） | 开连接不等于愿意把活交出去 |
+| 连接 | `handoff.link == "on"` | 关着时从机根本来不了 |
+| 从机 | `hub.live_voices()` 非空且含作品音色 | 从机没有的音色进了池子也只是排队 |
+| 片段 | 指纹与作品一致 | 带 `prepared_voice` 的对白段派过去会被念错声音 |
+
+- **本地不重复算**：入池的片段标 `queue_paused=1`（`store.pause_segments` 精确到
+  idx，不复用整代暂停）。本地队列取活本来就带 `queue_paused=0`，零改动跳过。
+- **时序**：分流在 `_submit` 的 `with self.lock` 里、`wake.set()` 之前——本地队列
+  取活走同一把锁，不存在「刚入池就被本地顺带算掉」的窗口。
+- **归还**：清空池子前抓 `hub.dispatched_items()` 快照，清空后
+  `resume_dispatched` 按它取消暂停并唤醒本地队列。快照在清空**之前**抓——清了
+  就不知道哪些片段曾被池子占着。
+- **回填对工作流透明**：工作流的完成判定是文件轮询（`GET /jobs/{id}` 等片段
+  `done` → `GET /workflow/audio/{filename}` 下载，无回调）。adopter 对
+  `audio_storage='temporary'` 的工作流记录用与本地一字不差的临时文件名
+  （`sha256(job_id:idx:key)`）写进 `workflow_audio.root`——工作流侧零改动。
+- **界面**：主电脑页「任务池」卡有「新作品自动派发给在线从机」勾选。勾选状态
+  **跟着 `/handoff` 轮询走**（响应里带 `dispatch.auto`），不发单独的请求——测试与
+  离线场景的假客户端返回裸 dict，`checked()` 收到就炸；用户刚点过的 2.5 秒内
+  轮询不回写，否则会把刚点的选择抹掉。写配置走 `PUT /settings/dispatch`。
+  另有一个真坑：`set_auto` 的参数不能叫 `checked`——那会遮住导入的 `checked()`
+  响应解包函数，测试里以 `'bool' object is not callable` 暴露。
+- 守卫：`tests/test_dispatch_auto.py`（10 项）——四道门槛各一条、入池后本地
+  队列取不到、多音色对白留本地、重复提交不双派、清空归还、自测任务不进
+  归还映射、工作流临时音频端到端、设置端点往返、真提交路径接线。
+
 ---
 
 ## 16. 界面归位（0.13，`voice_workbench/desktop/pairing/`）

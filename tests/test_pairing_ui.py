@@ -190,3 +190,66 @@ def test_sidebar_entry_is_not_a_tab(app, tmp_path):
         assert len(window.nav_buttons) == 4
     finally:
         window.close()
+
+
+def test_master_panel_reflects_and_toggles_auto_dispatch(app):
+    """自动派发的勾：状态跟着 /handoff 轮询走，点击时写一次配置。
+
+    勾选状态**不发单独的请求**——假客户端返回裸 dict，`checked()` 收到就炸；
+    这一条静态守卫钉住 apply() 路径上不许出现 GET /settings/dispatch。
+    """
+    pytest.importorskip("PyQt6")
+    from PyQt6.QtWidgets import QWidget
+    from voice_workbench.desktop.pairing.master import MasterPanel
+    from voice_workbench.desktop.settings.common import SettingsComponents
+
+    puts = []
+
+    class FakeResponse:
+        is_error = False
+
+        def json(self):
+            return {"auto": True}
+
+    class FakeClient:
+        def put(self, path, json=None):
+            puts.append((path, json))
+            return FakeResponse()
+
+        def get(self, path):
+            return {}
+
+    class Stub(QWidget, SettingsComponents):
+        def __init__(self):
+            super().__init__()
+            self.owner = type("Owner", (), {"url": "http://127.0.0.1:1", "data_dir": pathlib.Path(".")})()
+
+            def call(action, success=None, failure=None):
+                result = action(FakeClient())
+                if success is not None:
+                    success(result)
+
+            self.owner.call = call
+
+    control = MasterPanel(Stub())
+    try:
+        # 轮询带回来的状态直接落到勾上。
+        control.apply({"dispatch": {"auto": True, "total": 0}})
+        assert control.auto_check.isChecked()
+        control.apply({"dispatch": {"auto": False, "total": 0}})
+        assert not control.auto_check.isChecked()
+        assert puts == [], "打开面板不许发请求：勾选状态只来自轮询"
+
+        # 用户点击：写一次配置，并进入宽限期。
+        control.auto_check.setChecked(True)
+        assert puts == [("/settings/dispatch", {"auto": True})]
+        assert control.auto_until > 0
+    finally:
+        control.timer.stop()
+
+
+def test_master_panel_apply_makes_no_settings_request():
+    """静态守卫：apply / _render_dispatch 路径上不许出现 GET /settings/dispatch。"""
+    source = (ROOT / "voice_workbench/desktop/pairing/master.py").read_text(encoding="utf-8")
+    assert 'client.get("/settings/dispatch")' not in source, \
+        "假客户端返回裸 dict，checked() 收到就炸；勾选状态只能来自 /handoff 轮询"

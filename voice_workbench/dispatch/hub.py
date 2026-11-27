@@ -311,6 +311,36 @@ class MasterHub:
         return (f"主电脑还有 {len(waiting)} 段在等，但它们用的音色这台电脑上没有：{sample}。"
                 "在那台电脑上做一次「资产交接」把音色传过来，就会开始派活。")
 
+    def live_voices(self):
+        """在线从机上报的音色并集；空集合表示现在没有能干活的从机。
+
+        自动派发用它做**提交时**的分流：从机没有的音色不进池子（进了也只是
+        排队等人），留在本地照常算。认领时还有一道 `_can_do` 兜底，两道各管
+        一半——这里管「要不要派」，那里管「派给谁」。
+        """
+        with self.lock:
+            self._expire()
+            union = set()
+            for peer in self.peers.values():
+                if peer.get("revoked") or not peer.get("online"):
+                    continue
+                reported = peer.get("voices")
+                if reported:
+                    union.update(str(v) for v in reported)
+            return union
+
+    def dispatched_items(self):
+        """池子里每个作品占着哪些片段：清空池子时按它把片段还给本地队列。"""
+        with self.lock:
+            mapping = {}
+            for task in self.tasks.values():
+                job = str(task.get("job") or "")
+                if not job:
+                    continue        # 自测任务不挂在作品上，无可归还
+                idxs = mapping.setdefault(job, set())
+                idxs.update(int(item["idx"]) for item in task.get("items") or [])
+            return {job: sorted(idxs) for job, idxs in mapping.items()}
+
     def _peer(self, slave: str, name: str = "", voices=None):
         """取出/建立 peer 记录并刷新存活。调用方已持锁。"""
         peer = self.peers.setdefault(slave, {"id": slave, "name": name or slave})

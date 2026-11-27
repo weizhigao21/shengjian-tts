@@ -13,7 +13,13 @@ router = APIRouter()
 
 @router.get("/handoff")
 def handoff_status(request: Request):
-    return manager(request).handoff.status()
+    m = manager(request)
+    answer = m.handoff.status()
+    dispatch = answer.get("dispatch")
+    if isinstance(dispatch, dict):
+        # 勾选状态跟着轮询走：主电脑页一秒一次的 poll 里就有，不用单独请求。
+        dispatch["auto"] = m.config.dispatch_auto()
+    return answer
 
 
 # -- 被控端：从主电脑拉 ---------------------------------------------------
