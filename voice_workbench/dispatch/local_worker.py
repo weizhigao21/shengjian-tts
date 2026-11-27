@@ -49,6 +49,9 @@ class LocalWorker:
         self.failed = 0
         self.current = ""      # 正在算的任务 id，空串表示空闲
         self.error = ""
+        # 主电脑自己的资源采样：设备卡里「本机」那一行也显示 CPU/GPU/内存。
+        from .metrics import MetricsSampler
+        self.metrics = MetricsSampler(clock=clock)
         self._thread = threading.Thread(target=self._loop, name="dispatch-local-worker", daemon=True)
         if autostart:
             self._thread.start()
@@ -99,12 +102,18 @@ class LocalWorker:
     def _loop(self):
         while not self._stop.is_set():
             try:
+                self._report_metrics()
                 if not self._tick():
                     self._stop.wait(self.IDLE_POLL)
             except Exception as exc:           # noqa: BLE001 - 工人线程不能死
                 with self.lock:
                     self.error = str(exc)
                 self._stop.wait(5.0)
+
+    def _report_metrics(self):
+        """把本机指标挂到设备卡的「本机」行；闸门不过时也要更新，否则永远旧数据。"""
+        if self.enabled():
+            self.manager.handoff.hub.set_peer_metrics("master-local", self.metrics.snapshot())
 
     def _tick(self) -> bool:
         """一轮：过闸门、认领、算完交回。返回是否真的干了活（False=空转）。"""

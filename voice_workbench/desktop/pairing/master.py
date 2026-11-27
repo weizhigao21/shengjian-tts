@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QHBoxLayout, QProgressBar, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from ...dispatch.metrics import MetricsSampler
 from ...handoff.manifest import SCOPES
 from ...ui import button, label
 from ..api_client import checked
@@ -148,12 +149,19 @@ class MasterPanel(QWidget):
 
         # -- ③ 已连的设备 --------------------------------------------------
         # 没有这一块时，用户只能从「2 台在跑」猜是哪两台、跑到哪里、谁失败了。
-        self.devices_note = label("还没有从机连着。让那台电脑打开「主仆模式 → 从电脑」，"
-                                  "粘贴地址连上来，它就会自己来领活。", "hint")
+        self.devices_note = label("", "hint")
         self.devices_note.setWordWrap(True)
         self.devices_note.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        # 每台从机独立一行：状态一行、CPU/GPU/内存 一行。行按 peer id 建一次，
+        # 之后只更新文字——1.2 秒一次的重建会让整个卡片闪。
+        self.device_rows = QWidget()
+        self.device_rows_layout = QVBoxLayout(self.device_rows)
+        self.device_rows_layout.setContentsMargins(0, 0, 0, 0)
+        self.device_rows_layout.setSpacing(10)
+        self._device_rows = {}
         self.slaves_card = settings_group([settings_row(
             "已连的设备", self.devices_note, ())])
+        self.slaves_card.layout().addWidget(self.device_rows)
         layout.addWidget(self.slaves_card)
 
         # -- ④ 资产交接（可选） --------------------------------------------
@@ -418,17 +426,61 @@ class MasterPanel(QWidget):
             "音频已写进作品，暂存副本在 " + str(snapshot.get("inbox") or "")
             + f"。每个任务 {snapshot.get('chunk') or 1} 条文本（主电脑 config.json 的 dispatch.chunk）。")
 
+    def _metrics_line(self, peer) -> str:
+        """一台设备的 CPU/GPU/内存 那一行。缺数据要说清为什么，不要留空。"""
+        metrics = peer.get("metrics")
+        if not isinstance(metrics, dict):
+            return "CPU/GPU/内存 指标未上报（从机是旧版本）"
+        parts = []
+        cpu = metrics.get("cpu")
+        parts.append(f"CPU {cpu:.0f}%" if isinstance(cpu, (int, float)) else "CPU 未采样")
+        gpu = metrics.get("gpu")
+        if isinstance(gpu, dict):
+            parts.append(f"GPU {gpu.get('gpu_util', 0)}% · "
+                         f"显存 {gpu.get('gpu_used_mb', 0) / 1024:.1f}/{gpu.get('gpu_total_mb', 0) / 1024:.1f} GB")
+        else:
+            parts.append("GPU 未采样")
+        ram = metrics.get("ram")
+        if isinstance(ram, (list, tuple)) and len(ram) == 2:
+            parts.append(f"内存 {ram[0]}/{ram[1]} GB")
+        else:
+            parts.append("内存 未采样")
+        line = " · ".join(parts)
+        age = peer.get("metrics_age")
+        if isinstance(age, (int, float)) and age > MetricsSampler.STALE_AFTER + 4:
+            line += "（数据过期）"
+        return line
+
     def _render_peers(self, peers, slaves, failed):
-        """连着谁、在跑什么。先把 peers 画出来，再补上失败原因。
+        """连着几台、每台的实时状态。先说台数，再逐台画：状态一行、指标一行。
 
         分两件事说清楚：**连着但没活**（pool 空或缺音色）与**压根没连上**。
-        以前只有「在跑」这一种证据，池子一空就显示「没有从机连着」。
+        指标缺数据时给占位说明（旧版本从机 / 采样不可用 / 数据过期），不留空白。
         """
         running = {item.get("id"): item for item in slaves}
-        lines = []
+        failed_note = ""
+        if failed:
+            reason = (failed[0].get("error") or "未知原因").splitlines()[0][:40]
+            failed_note = f"{len(failed)} 段失败：{reason}"
+        if not peers:
+            self._sync_device_rows([])
+            self.device_rows.setVisible(False)
+            self.devices_note.setText("还没有从机连着。让那台电脑打开「主仆模式 → 从电脑」，"
+                                      "粘贴地址连上来，它就会自己来领活。"
+                                      + (f"（{failed_note}）" if failed_note else ""))
+            return
+        self.device_rows.setVisible(True)
+        summary = f"共 {len(peers)} 台在线"
+        if failed_note:
+            summary += f" · {failed_note}"
+        self.devices_note.setText(summary)
+
+        seen = set()
         for peer in peers:
-            who = peer.get("name") or peer.get("id") or "从机"
-            job = running.get(peer.get("id"))
+            pid = str(peer.get("id") or "")
+            seen.add(pid)
+            who = peer.get("name") or pid or "从机"
+            job = running.get(pid)
             if job:
                 done, total = job.get("done") or 0, job.get("total") or 0
                 line = f"{who} · 正在跑 {job.get('running') or 0} 单"
@@ -439,16 +491,31 @@ class MasterPanel(QWidget):
                 voices = peer.get("voices") or []
                 if voices:
                     line += f"（{len(voices)} 个音色）"
-            lines.append(line)
-        if failed:
-            # 失败的段要指名原因：只报「N 段失败」，用户不知道去哪找。
-            reason = (failed[0].get("error") or "未知原因").splitlines()[0][:40]
-            lines.append(f"{len(failed)} 段失败：{reason}")
-        if not lines:
-            self.devices_note.setText("还没有从机连着。让那台电脑打开「主仆模式 → 从电脑」，"
-                                      "粘贴地址连上来，它就会自己来领活。")
-            return
-        self.devices_note.setText("　".join(lines))
+            if pid not in self._device_rows:
+                row = QWidget()
+                layout = QVBoxLayout(row)
+                layout.setContentsMargins(0, 0, 0, 0)
+                layout.setSpacing(2)
+                who_label = label("", "")
+                who_label.setWordWrap(True)
+                metrics_label = label("", "hint")
+                metrics_label.setWordWrap(True)
+                layout.addWidget(who_label)
+                layout.addWidget(metrics_label)
+                self.device_rows_layout.addWidget(row)
+                self._device_rows[pid] = (row, who_label, metrics_label)
+            _, who_label, metrics_label = self._device_rows[pid]
+            who_label.setText(line)
+            metrics_label.setText(self._metrics_line(peer))
+        self._sync_device_rows(seen)
+
+    def _sync_device_rows(self, seen):
+        """下线/消失的设备把行撤掉，避免残留上次会话的幽灵。"""
+        for pid in list(self._device_rows):
+            if pid not in seen:
+                row = self._device_rows.pop(pid)[0]
+                row.setParent(None)
+                row.deleteLater()
 
     # -- 渲染 --------------------------------------------------------------
     def apply(self, state):

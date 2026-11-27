@@ -888,7 +888,8 @@ class _Handler(BaseHTTPRequestHandler):
                 answer = hub.poll(slave, str(value.get("name") or ""), voices,
                                   run=str(value.get("run") or ""),
                                   epoch=value.get("epoch") or 0,
-                                  progress=value.get("progress"))
+                                  progress=value.get("progress"),
+                                  metrics=value.get("metrics"))
                 return self._json_body(answer, 200)
             if tail[0] == "run" and len(tail) == 3:
                 run, action = tail[1], tail[2]

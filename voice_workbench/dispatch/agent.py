@@ -68,6 +68,10 @@ class Agent:
         self.protocol = 0
         self.token = ""
         self.run = ""
+        # 资源采样：每次 poll 把 CPU/GPU/内存捎给主端——主端的设备卡要显示
+        # 每台从机的实时状态，而 poll 本来就 2 秒一次，不用单独的通道。
+        from .metrics import MetricsSampler
+        self.metrics = MetricsSampler(clock=clock)
         self.epoch = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -106,6 +110,10 @@ class Agent:
         if thread and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=wait)
         self._thread = None
+        try:
+            self.metrics.stop()
+        except Exception:                  # noqa: BLE001
+            pass
         with self.lock:
             if self.state != p.OFF:
                 self._note("已停止等待主电脑")
@@ -433,6 +441,10 @@ class Agent:
             payload.update({"run": run, "epoch": int(epoch)})
         if progress is not None:
             payload["progress"] = int(progress)
+        try:
+            payload["metrics"] = self.metrics.snapshot()
+        except Exception:                  # noqa: BLE001 - 指标丢了不该影响认领
+            pass
         answer = self._post("/dispatch/poll", payload) or {}
         self.declared = voices
         return answer

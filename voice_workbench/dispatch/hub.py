@@ -341,6 +341,18 @@ class MasterHub:
                 idxs.update(int(item["idx"]) for item in task.get("items") or [])
             return {job: sorted(idxs) for job, idxs in mapping.items()}
 
+    def set_peer_metrics(self, slave: str, metrics) -> None:
+        """把一台设备的资源快照挂到 peer 上（本机工人用它上报主电脑自己的指标）。
+
+        与 poll 携带的指标同一个去处：设备卡只认 peer["metrics"] + metrics_at。
+        """
+        if not isinstance(metrics, dict):
+            return
+        with self.lock:
+            peer = self._peer(str(slave or ""), "")
+            peer["metrics"] = metrics
+            peer["metrics_at"] = self.clock()
+
     def _peer(self, slave: str, name: str = "", voices=None):
         """取出/建立 peer 记录并刷新存活。调用方已持锁。"""
         peer = self.peers.setdefault(slave, {"id": slave, "name": name or slave})
@@ -548,7 +560,7 @@ class MasterHub:
                 "deadline": float(task.get("deadline") or 0.0)}
 
     def poll(self, slave: str, name: str = "", voices=None, run: str = "", epoch=0,
-             progress=None, protocol: int = p.PROTOCOL) -> dict:
+             progress=None, protocol: int = p.PROTOCOL, metrics=None) -> dict:
         """v3 的唯一入口：心跳、领活、续租都在这一次请求里。
 
         `run`/`epoch` 指「我手上这一批」；带上它表示续租而不是领新活。
@@ -563,6 +575,10 @@ class MasterHub:
             now = self.clock()
             peer = self._peer(slave, name, voices)
             peer["protocol"] = int(protocol)
+            # 从机随 poll 捎来的资源快照：设备卡显示每台的 CPU/GPU/内存。
+            if isinstance(metrics, dict):
+                peer["metrics"] = metrics
+                peer["metrics_at"] = now
             if peer.get("revoked"):
                 raise PermissionError("DISPATCH_REVOKED")
             if run:
@@ -867,7 +883,10 @@ class MasterHub:
                                "voices": list(peer.get("voices") or []),
                                "state": peer.get("state") or "",
                                "protocol": int(peer.get("protocol") or 0),
-                               "idle": round(max(0.0, self.clock() - float(peer.get("seen") or 0)), 1)}
+                               "idle": round(max(0.0, self.clock() - float(peer.get("seen") or 0)), 1),
+                               "metrics": peer.get("metrics"),
+                               "metrics_age": (round(self.clock() - float(peer.get("metrics_at") or 0), 1)
+                                               if peer.get("metrics_at") else None)}
                               for peer in self.peers.values() if peer.get("online", True)],
                     "inbox": str(self.inbox), "events": list(self.events)[-6:],
                     "protocol": self.protocol, "lease": self.lease_v3,
