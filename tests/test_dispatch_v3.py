@@ -564,6 +564,7 @@ def test_progress_carries_backend_and_seconds(tmp_path):
     """从机本机库里的后端与耗时，要随 progress 交上来。"""
     from voice_workbench.dispatch.manager_runtime import ManagerRuntime
     from voice_workbench.store import Store
+    from voice_workbench.workflow_audio import WorkflowAudio
 
     store = Store(tmp_path)
 
@@ -572,6 +573,8 @@ def test_progress_carries_backend_and_seconds(tmp_path):
 
     manager = Manager()
     manager.store = store
+    manager.root = tmp_path
+    manager.workflow_audio = WorkflowAudio(manager)   # progress 解析临时音频路径用
     job = store.create("作品", {"id": "voice-1"}, "fp-1", [{"text": "一"}, {"text": "二"}])
     # finish 只认 status='running' 的行（和真实生成路径一致），先把它标成 running。
     _, claimed = store.next(job)     # 标成 running（真实路径就是这么走的）；idx 从 1 起

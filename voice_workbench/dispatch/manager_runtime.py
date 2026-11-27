@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 
 class ManagerRuntime:
@@ -67,12 +68,26 @@ class ManagerRuntime:
             status = "running" if "running" in states else "queued"
         # `inference`（用了哪个后端）与 `generation_seconds` 随回执带给主端：
         # 没有它们，「从机到底跑没跑批量、一条几秒」就只能去从机的日志里翻。
+        #
+        # `audio` 必须是**能打开的完整路径**：账本里存的是裸文件名（音频放在
+        # `data\audio` 或临时目录），而消费方（自测、从机代理回传）拿到的是
+        # `Path(audio).is_file()`——裸名相对进程工作目录解析，永远 False，
+        # 于是「生成成功却交不回去」，界面上只有一句「音频文件不在磁盘上」。
+        # 单测的 FakeRuntime 给的是全路径，正好把这个坑盖到真机才炸。
+        root = self.manager.root
+        resolved = []
+        for item in segments:
+            audio = item.get("audio")
+            if audio and not Path(str(audio)).is_absolute():
+                folder = (self.manager.workflow_audio.root
+                          if item.get("audio_storage") == "temporary" else root / "audio")
+                audio = str(folder / audio)
+            resolved.append({"idx": item["idx"], "status": item["status"],
+                             "audio": audio, "error": item.get("error"),
+                             "inference": item.get("inference"),
+                             "seconds": item.get("generation_seconds")})
         return {"status": status, "completed": job.get("completed", 0), "total": job.get("total", 0),
-                "segments": [{"idx": item["idx"], "status": item["status"],
-                              "audio": item.get("audio"), "error": item.get("error"),
-                              "inference": item.get("inference"),
-                              "seconds": item.get("generation_seconds")}
-                             for item in segments]}
+                "segments": resolved}
 
     def cancel(self, job_id: str):
         self.manager.store.cancel(job_id)
