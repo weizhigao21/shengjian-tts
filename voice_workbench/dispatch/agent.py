@@ -447,9 +447,15 @@ class Agent:
                            p.DIGEST_HEADER: hashlib.sha256(data).hexdigest()})
 
     def _commit(self, run: dict, items, outcome: str = "ok", error: str = ""):
+        """`items` 可以是 id 字符串，也可以是带 `seconds`/`backend` 的字典。
+
+        带上它们，主端的账本才能回答「这批到底用了哪个后端、一条几秒」——
+        这两个数字不随回执上传的话，性能问题只能去从机日志里翻。
+        """
+        entries = [item if isinstance(item, dict) else {"id": str(item)} for item in items]
         return self._post(f"/dispatch/run/{run['id']}/commit",
                           {"epoch": int(run["epoch"]),
-                           "items": [{"id": str(item)} for item in items],
+                           "items": entries,
                            "outcome": outcome, "error": str(error or "")})
 
     def _abort(self, run: dict, reason: str):
@@ -525,8 +531,15 @@ class Agent:
             if not path.is_file():
                 missing.append(item["id"])
                 continue
+            entry = {"id": item["id"]}
+            seconds = segment.get("seconds")
+            if seconds is not None:
+                entry["seconds"] = round(float(seconds), 3)
+            backend = str((segment.get("inference") or {}).get("backend") or "")
+            if backend:
+                entry["backend"] = backend
             if self._send_item(run, item, path):
-                uploaded.append(item["id"])
+                uploaded.append(entry)
             else:
                 missing.append(item["id"])
         if failed and not uploaded:

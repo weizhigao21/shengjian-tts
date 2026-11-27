@@ -44,7 +44,9 @@ class FakeManager:
         self.store = SimpleNamespace(get=self.get,
                                      cancel=lambda job_id, generation=None: None)
 
-    def submit(self, title, voice, segments, overrides=None):
+    def submit(self, title, voice, segments, overrides=None, inference_mode="auto"):
+        # 派活与自测共用 ManagerRuntime：任务固定带 inference_mode="batch"，
+        # 不然凑不满 min_batch_size 时会整条悄悄落回原生引擎。
         if self.slow:
             time.sleep(self.slow)
         if self.fail_submit:
@@ -65,7 +67,8 @@ class FakeManager:
                                             "talker_mode": "graph",
                                             "predictor_mode": "fixed"}})
             self.jobs[jid] = items
-            self.submitted.append({"title": title, "voice": voice, "count": len(segments)})
+            self.submitted.append({"title": title, "voice": voice, "count": len(segments),
+                                   "inference_mode": inference_mode})
         return jid
 
     def get(self, job_id, **_):
@@ -82,6 +85,8 @@ def test_fifty_items_go_through_the_pool_and_come_back(tmp_path):
     until(lambda: test.snapshot()["state"] in ("done", "failed"))
     snap = test.snapshot()
     assert snap["state"] == "done", snap["error"]
+    assert all(item["inference_mode"] == "batch" for item in m.submitted), \
+        "派活与自测的任务必须固定走批量后端，否则凑不满门槛就落回原生引擎"
     summary = snap["summary"]
     assert summary["ok"] == 50 and summary["failed"] == 0
     # 50 条按 8 条一单切成 7 单（6×8 + 1×2），全部交回。

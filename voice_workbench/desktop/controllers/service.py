@@ -11,6 +11,33 @@ from ...services.port_guard import release
 from ..api_client import checked
 
 
+SERVICE_LOG_LIMIT = 10 * 1024 * 1024
+SERVICE_LOG_KEEP = 3
+
+
+def rotate_service_log(data_dir, limit: int = SERVICE_LOG_LIMIT, keep: int = SERVICE_LOG_KEEP):
+    """服务日志只在**启动服务**时轮转一次，按大小封顶。
+
+    为什么不用 RotatingFileHandler：写这个文件的是子进程 stdout 的重定向，
+    不是 Python logging——轮转只能发生在「打开文件之前」。为什么够用：
+    一次会话内日志最多涨几十 MB（实测 5 小时 117 MB），启动时轮转一轮就
+    封住了无限增长。保留 `keep` 份旧日志，排查跨天问题仍有得看。
+    """
+    path = Path(data_dir) / "logs" / "service.log"
+    try:
+        if not path.exists() or path.stat().st_size < limit:
+            return
+        for index in range(keep - 1, 0, -1):
+            older = path.with_name(f"service-{index}.log")
+            newer = path.with_name(f"service-{index + 1}.log")
+            if older.exists():
+                older.replace(newer)      # service-1 → service-2：从新往旧腾位置
+        path.rename(path.with_name("service-1.log"))
+    except OSError:
+        # 轮转失败不拦启动：大不了这份日志继续长，下次再收。
+        pass
+
+
 class ServiceController:
     def _existing_service(self, value):
         self.connecting_service = False
@@ -93,6 +120,7 @@ class ServiceController:
             (self.data_dir / "logs").mkdir(exist_ok=True)
             if self.process_log:
                 self.process_log.close()
+            self._rotate_service_log()
             self.process_log = (self.data_dir / "logs" / "service.log").open("ab")
             self.process_log.seek(0, os.SEEK_END)
             self.log_offset = self.process_log.tell()
@@ -114,6 +142,32 @@ class ServiceController:
         finally:
             self.connecting_service = False
             self.reconnect_button.setEnabled(True)
+
+    def _rotate_service_log(self):
+        """服务日志只在**启动服务**时轮转一次，按大小封顶。
+
+        为什么不用 RotatingFileHandler：写这个文件的是子进程的 stdout 重定向，
+        不是 Python logging——轮转只能发生在「打开文件之前」。为什么够用：
+        一次会话内日志最多涨几十 MB（这次实测 5 小时 117 MB），启动时轮转
+        一轮就封住了无限增长；运行中偶尔越界一点，下次启动收走。
+        保留 3 份旧日志，排查跨天问题时仍有得看。
+        """
+        limit = 10 * 1024 * 1024
+        keep = 3
+        path = self.data_dir / "logs" / "service.log"
+        try:
+            if path.exists() and path.stat().st_size < limit:
+                return
+            for index in range(keep - 1, 0, -1):
+                older = path.with_name(f"service-{index}.log")
+                newer = path.with_name(f"service-{index + 1}.log")
+                if older.exists():
+                    newer.replace(older) if newer.exists() else older.rename(newer)
+            if path.exists():
+                path.rename(path.with_name("service-1.log"))
+        except OSError:
+            # 轮转失败不拦启动：大不了这份日志继续长，下次再收。
+            pass
 
     def _service_output(self):
         path = self.data_dir / "logs" / "service.log"

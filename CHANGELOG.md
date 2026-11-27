@@ -1,5 +1,22 @@
 # 更新记录
 
+## 0.18.1 · 2026-11-27（测试包）
+
+P0 修复的两个性能项与账本的吞吐字段：
+
+- **派活任务固定 `inference_mode="batch"`**（`dispatch/manager_runtime.py`）。生产配置
+  `min_batch_size=6`，派活任务默认 4 条凑不满门槛，`claim_batch` 返回空后整条悄悄落到
+  原生引擎逐条生成——从机从来没真正跑过批量，慢 5–10 倍且没有报错。指定 batch 后门槛
+  降为 2，4 条即可成批；后端不可用时仍自动回退原生。
+- **回执带 `seconds` 与 `backend`**。从机随 `commit` 的每个条目带回本机
+  `segments.inference` 的后端与耗时，账本回执与 `snapshot()["throughput"]` 直接回答
+  「这批用了哪个后端、一条几秒」。
+- **`service.log` 按大小轮转**（`desktop/controllers/service.py` 的 `rotate_service_log()`，
+  启动服务时收一次，10 MB × 3 份）。文件是子进程 stdout 的重定向，无法上
+  RotatingFileHandler；实测 5 小时 117 MB 且此前无上限。
+- 测试：`test_dispatch_v3.py` 4 项（commit 记录后端与秒、progress 透传、submit 固定 batch、
+  端到端 throughput）、`test_service_log_rotation.py` 4 项、`test_selftest.py` 加批量标记断言。
+
 ## 0.18.0 · 2026-11-27（测试包）
 
 **角色跟着邀请走**：谁给出地址与配对码，谁就是主；谁拿着地址连过来，谁就是从。
@@ -11,6 +28,16 @@
 - **重排只给缺的那一条**。下发给从机的视图只含还没有回执的条目；一批 4 条坏 1 条，
   从机交回好的 3 条并 `commit(partial)`，第二次只提交、只计算失败的那 1 条。
   以前是整批按失败报、4 条全部重算。条目都交回只是收尾没送到的任务直接关单，不再派一次。
+- **派活任务固定走批量后端**。`ManagerRuntime.submit` 现在带
+  `inference_mode="batch"`：批量启动门槛是 `min_batch_size`（生产配置 6），派活任务
+  默认 4 条凑不满门槛，`claim_batch` 返回空后**整条悄悄落回原生引擎逐条生成**——
+  从机从来没真正跑过批量，慢 5–10 倍且没有报错。指定 batch 后门槛降为 2，
+  4 条即可成批；后端不可用时仍自动回退。配套：从机随 `commit` 的每个条目带回
+  `seconds` 与 `backend`，账本回执与 `snapshot()["throughput"]` 直接给出
+  「这批用了哪个后端、一条几秒」。
+- **`service.log` 按大小轮转**（启动服务时收一次，10 MB × 3 份）。这个文件是子进程
+  stdout 的重定向，不能上 RotatingFileHandler；实测 5 小时涨到 117 MB 且此前无上限。
+  轮转抽成 `rotate_service_log()`，4 项测试（小文件不动、超限挪走、只留三份、失败不拦启动）。
 - **角色由动作决定**。`mark_role` 只切页与写 `data/pairing/ui.json`，**不发请求**——
   它是在那个请求的回包里被调用的，再 poll 一次会变成 `apply → mark_role → poll` 的圈。
   两个入口各自调用：开连接 → `send_invitation()`（主）；从机控制台连上 / 资产接收

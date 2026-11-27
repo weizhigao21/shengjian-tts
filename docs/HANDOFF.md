@@ -809,6 +809,13 @@ hub.plan(50 条) → hub.claim → ManagerRuntime.submit → 本机队列 / 批�
   并带上失败原因（界面要能看到「这一条显存不足」，而不是只有「已交回 3 / 4 段」）。
 - **收齐即关单**：领活时发现一个排队中的任务所有条目都有回执，直接标 `done`，
   不再派出去让从机把交过的一切重算一遍。
+- **派活任务固定 `inference_mode="batch"`**。批量的启动门槛是 `min_batch_size`（生产配置 6），
+  任务 4 条凑不满时 `claim_batch` 返回空，整条**悄悄**落到原生引擎逐条生成——慢 5–10 倍
+  且没有报错。指定 batch 后门槛降为 2；后端不可用时仍自动回退原生（机制是现成的）。
+- **回执带后端与耗时**。从机随 `commit` 的条目带回 `seconds` 与 `backend`（来自本机
+  `segments.inference`），主端账本的回执与 `snapshot()["throughput"]` 因此能直接回答
+  「这批用了哪个后端、一条几秒」。`ManagerRuntime.submit` 固定 batch 的守卫在
+  `tests/test_dispatch_v3.py::test_dispatched_jobs_prefer_the_batch_backend`。
 - 守卫：`tests/test_dispatch_v3.py`——缺省与越界、重排只给缺的那条、收齐即关单、
   从机交回好的那几条且第二次只提交失败的那条、界面与接口都不许再写死 1。
 

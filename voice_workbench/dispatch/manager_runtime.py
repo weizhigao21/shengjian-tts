@@ -43,7 +43,12 @@ class ManagerRuntime:
 
     def submit(self, title: str, voice: str, overrides: dict | None, texts) -> str:
         segments = [{"text": str(text)} for text in texts]
-        return self.manager.submit(f"{self.prefix}{title}", voice, segments, overrides=overrides or None)
+        # 固定走批量后端（不可用时自动回退原生）。为什么不能是 auto：
+        # 批量的启动门槛是 `min_batch_size`（生产配置里是 6），而派活任务默认只有
+        # 4 条——`claim_batch` 凑不满 6 条就返回空，整条悄悄落到原生引擎逐条生成，
+        # 慢 5–10 倍且没有任何报错。指定 batch 后门槛降为 2，4 条也能成批。
+        return self.manager.submit(f"{self.prefix}{title}", voice, segments,
+                                   overrides=overrides or None, inference_mode="batch")
 
     def progress(self, job_id: str) -> dict:
         job = self.manager.store.get(job_id)
@@ -60,9 +65,13 @@ class ManagerRuntime:
             status = "failed"
         else:
             status = "running" if "running" in states else "queued"
+        # `inference`（用了哪个后端）与 `generation_seconds` 随回执带给主端：
+        # 没有它们，「从机到底跑没跑批量、一条几秒」就只能去从机的日志里翻。
         return {"status": status, "completed": job.get("completed", 0), "total": job.get("total", 0),
                 "segments": [{"idx": item["idx"], "status": item["status"],
-                              "audio": item.get("audio"), "error": item.get("error")}
+                              "audio": item.get("audio"), "error": item.get("error"),
+                              "inference": item.get("inference"),
+                              "seconds": item.get("generation_seconds")}
                              for item in segments]}
 
     def cancel(self, job_id: str):

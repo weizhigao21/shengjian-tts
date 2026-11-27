@@ -527,3 +527,109 @@ def test_nothing_hardcodes_one_text_per_task_anymore():
     api = (root / "voice_workbench/http_api/dispatch.py").read_text(encoding="utf-8")
     assert '"chunk": 1' not in page, "界面又在替用户写死每批 1 条"
     assert 'body.get("chunk") or 1' not in api, "接口又把缺省兜底成 1 条"
+
+
+def test_commit_records_backend_and_seconds_into_the_ledger(master):
+    """回执要能回答「这批用了哪个后端、一条几秒」。
+
+    没有这两个字段，派活的性能问题只能去从机日志里翻——那不是排障，是考古。
+    """
+    import hashlib
+
+    state = master()
+    headers = enrolled(state)
+    state.hub.plan("作品", "voice-1", None, ["一", "二"], chunk=2, job="job-1")
+    run = call(state, "/dispatch/poll", {"slave": "slave-a", "protocol": 3}, headers=headers)[1]["run"]
+    assert call(state, f"/dispatch/run/{run['id']}/start", {"epoch": run["epoch"]}, headers=headers)[0] == 200
+    entries = []
+    for item in run["items"]:
+        data = wav_bytes(item["id"].encode())
+        entries.append({"id": item["id"], "seconds": 0.31, "backend": "qwen3_batch"})
+        call(state, f"/dispatch/run/{run['id']}/item/{item['id']}",
+             headers={**headers, "X-Epoch": str(run["epoch"]),
+                      "X-Digest": hashlib.sha256(data).hexdigest()}, raw=data)
+    answer = call(state, f"/dispatch/run/{run['id']}/commit",
+                  {"epoch": run["epoch"], "outcome": "ok", "items": entries}, headers=headers)[1]
+    assert answer["metrics"]["backend"] == "qwen3_batch"
+    assert answer["metrics"]["per_item"] == 0.31
+    task = state.hub.tasks[run["id"]]
+    receipt = task["received"][run["items"][0]["id"]]
+    assert receipt["backend"] == "qwen3_batch" and receipt["seconds"] == 0.31
+    assert "path" not in receipt, "回执仍然不该有落盘路径"
+    snapshot = state.hub.snapshot()
+    assert snapshot["throughput"]["per_item"] == 0.31
+
+
+def test_progress_carries_backend_and_seconds(tmp_path):
+    """从机本机库里的后端与耗时，要随 progress 交上来。"""
+    from voice_workbench.dispatch.manager_runtime import ManagerRuntime
+    from voice_workbench.store import Store
+
+    store = Store(tmp_path)
+
+    class Manager:
+        pass
+
+    manager = Manager()
+    manager.store = store
+    job = store.create("作品", {"id": "voice-1"}, "fp-1", [{"text": "一"}, {"text": "二"}])
+    # finish 只认 status='running' 的行（和真实生成路径一致），先把它标成 running。
+    _, claimed = store.next(job)     # 标成 running（真实路径就是这么走的）；idx 从 1 起
+    store.finish(job, claimed["idx"], audio="a.wav", duration=1.0, generation_seconds=0.31,
+                 inference={"backend": "qwen3_batch"})
+    answer = ManagerRuntime(manager).progress(job)
+    segment = answer["segments"][0]
+    assert segment["seconds"] == 0.31
+    assert segment["inference"]["backend"] == "qwen3_batch"
+
+
+def test_dispatched_jobs_prefer_the_batch_backend(master, tmp_path):
+    """派活任务固定 inference_mode=batch：门槛降到 2，4 条也能成批。
+
+    生产配置 min_batch_size=6，任务只有 4 条时 claim_batch 凑不满，会整条
+    悄悄落回原生引擎——慢 5–10 倍且没有报错。这条守卫钉住 `submit` 里的
+    `inference_mode="batch"`。
+    """
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[1]
+              / "voice_workbench/dispatch/manager_runtime.py").read_text(encoding="utf-8")
+    assert 'inference_mode="batch"' in source
+    # 也验行为：ManagerRuntime.submit 交给 manager 的段必须带着 batch 标记。
+    from voice_workbench.dispatch.manager_runtime import ManagerRuntime
+
+    class Manager:
+        def submit(self, title, model_name, segments, overrides=None, **kwargs):
+            self.kwargs = kwargs
+            self.segments = segments
+            return "job-1"
+
+    manager = Manager()
+    ManagerRuntime(manager).submit("作品", "voice-1", None, ["一"])
+    assert manager.kwargs.get("inference_mode") == "batch"
+
+
+def test_the_agent_reports_backend_and_seconds_on_commit(master, tmp_path):
+    """端到端：从机算完的 backend 与秒/条要出现在主端的账本里。"""
+    state = master()
+    state.hub.plan("作品", "voice-1", None, ["第一段", "第二段"], chunk=2, job="job-1")
+
+    class Timed(FakeRuntime):
+        def progress(self, job_id):
+            answer = super().progress(job_id)
+            for position, segment in enumerate(answer["segments"]):
+                segment["seconds"] = 0.3 + position * 0.05
+                segment["inference"] = {"backend": "qwen3_batch"}
+            return answer
+
+    agent = Agent(Timed(tmp_path), interval=0.05, timeout=5)
+    agent.start("127.0.0.1", state.port, state.code, "STUDIO")
+    try:
+        until(lambda: state.hub.snapshot()["counts"][p.DONE] == 1)
+        throughput = state.hub.snapshot()["throughput"]
+        assert throughput["backend"] == "qwen3_batch"
+        assert throughput["items"] == 2
+        assert 0.6 <= throughput["seconds"] <= 0.8
+        assert throughput["per_item"] == round(throughput["seconds"] / 2, 3)
+    finally:
+        agent.stop()

@@ -643,16 +643,26 @@ class MasterHub:
             reported = []
             for entry in (items or []):
                 if isinstance(entry, str):
-                    reported.append(entry)
+                    reported.append((entry, {}))
                 elif isinstance(entry, dict) and entry.get("id"):
-                    reported.append(str(entry["id"]))
+                    reported.append((str(entry["id"]), entry))
             accepted, rejected = [], []
-            for ident in reported:
+            for ident, meta in reported:
                 if ident not in wanted:
                     rejected.append({"id": ident, "error": "DISPATCH_ITEM_UNKNOWN"})
                 elif ident not in task["received"]:
                     rejected.append({"id": ident, "error": "DISPATCH_PARTIAL"})
                 else:
+                    # 从机随 commit 带回的耗时与后端：没有它们，「跑没跑批量、
+                    # 一条几秒」只能去从机的日志里翻。
+                    receipt = task["received"][ident]
+                    try:
+                        if meta.get("seconds") is not None:
+                            receipt["seconds"] = round(float(meta["seconds"]), 3)
+                    except (TypeError, ValueError):
+                        pass
+                    if meta.get("backend"):
+                        receipt["backend"] = str(meta["backend"])
                     accepted.append(ident)
             missing = [ident for ident in wanted if ident not in task["received"]]
             now = self.clock()
@@ -682,9 +692,21 @@ class MasterHub:
                     task["slave"] = ""
                     task["slave_name"] = ""
                 self.note(f"任务 {task['id']} 失败：{task['error']}", "warn")
+            produced = [task["received"][ident] for ident in wanted if ident in task["received"]
+                        and task["received"][ident].get("seconds") is not None]
+            total_seconds = sum(entry["seconds"] for entry in produced)
+            backends = sorted({entry["backend"] for entry in produced if entry.get("backend")})
+            task["metrics"] = {
+                "items": len(produced),
+                "seconds": round(total_seconds, 3),
+                "per_item": round(total_seconds / len(produced), 3) if produced else None,
+                "backend": "/".join(backends),
+                "committed": now,
+            }
             task["updated"] = now
             self._save(task)
             return {"ok": True, "state": task["state"], "run": task["run_state"],
+                    "metrics": task["metrics"],
                     "accepted": accepted, "rejected": rejected,
                     "received": len(task["received"]), "total": task["total"],
                     "partial": bool(task["partial"])}
@@ -824,6 +846,8 @@ class MasterHub:
                     "returned": dict(self.stats),
                     # v3 的账：收了多少条、多少批只到一半、多少批过期等补传。
                     "receipts": dict(self.counters),
+                    "throughput": next((task.get("metrics") for task in reversed(tasks)
+                                        if task.get("metrics")), None),
                     "orphaned": sum(1 for task in tasks if task.get("run_state") == p.ORPHANED),
                     "partial": sum(1 for task in tasks if task.get("partial")),
                     "failed": [{"id": task["id"], "error": task["error"]}
