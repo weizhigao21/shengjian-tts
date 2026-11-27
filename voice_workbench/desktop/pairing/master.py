@@ -132,9 +132,18 @@ class MasterPanel(QWidget):
         self.auto_check.setToolTip(
             "开启后，连接开着时新提交的作品会按从机音色自动分流：从机算得来的片段"
             "进任务池，其余留在本机照常生成。清空任务池会把已派出的片段还给本机。")
-        self.auto_check.toggled.connect(self.set_auto)
+        self.auto_check.toggled.connect(lambda on: self.set_toggle("auto", on))
         self.auto_until = 0.0
         self.pool_card.layout().addWidget(self.auto_check)
+        # 本机工人：主电脑自己也从池子认领任务，与从机并行消化（性能更强的
+        # 机器不该闲着）。默认开；用户在本机生成时工人自动让路。
+        self.local_check = QCheckBox("本机也参与推理（与从机并行）")
+        self.local_check.setToolTip(
+            "开启后，主电脑也作为池子的一个认领者：本机空闲时领任务、用本机批量"
+            "引擎计算后回填，与从机并行消化任务池。谁空谁领，不会重复计算。")
+        self.local_check.toggled.connect(lambda on: self.set_toggle("master_worker", on))
+        self.local_until = 0.0
+        self.pool_card.layout().addWidget(self.local_check)
         layout.addWidget(self.pool_card)
 
         # -- ③ 已连的设备 --------------------------------------------------
@@ -265,12 +274,12 @@ class MasterPanel(QWidget):
     def poll(self):
         self.owner.call(lambda client: checked(client.get("/handoff")), self.apply, lambda error: None)
 
-    # -- 自动派发 ----------------------------------------------------------
-    def set_auto(self, enabled):
+    # -- 自动派发与本机工人 ------------------------------------------------
+    def set_toggle(self, field: str, enabled: bool):
         # 勾先落地、请求后发：宽限期内轮询不回写，界面不会闪回旧值。
         # 参数不能叫 `checked`——那会遮住上面导入的 checked() 响应解包函数。
-        self.auto_until = time.time() + 2.5
-        action = lambda client: checked(client.put("/settings/dispatch", json={"auto": bool(enabled)}))
+        setattr(self, field + "_until", time.time() + 2.5)
+        action = lambda client: checked(client.put("/settings/dispatch", json={field: bool(enabled)}))
         self.owner.call(action, lambda value: None, lambda message: None)
 
     def copy(self):
@@ -381,6 +390,10 @@ class MasterPanel(QWidget):
             self.auto_check.blockSignals(True)
             self.auto_check.setChecked(bool(snapshot.get("auto")))
             self.auto_check.blockSignals(False)
+        if time.time() >= self.local_until:
+            self.local_check.blockSignals(True)
+            self.local_check.setChecked(snapshot.get("master_worker") is not False)
+            self.local_check.blockSignals(False)
         if not total:
             # 没派过活：这一行是「下一步做什么」，不是空状态。
             self.dispatch_label.setText("还没有派过活。从主界面打开一个作品，点这里派发。")

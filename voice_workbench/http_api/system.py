@@ -31,17 +31,26 @@ def set_performance(body: PerformanceSettings, request: Request):
 @router.get("/settings/dispatch")
 def dispatch_settings(request: Request):
     value = manager(request).config.dispatch_settings()
-    return {"auto": value.get("auto") is True, "chunk": value.get("chunk")}
+    return {"auto": value.get("auto") is True,
+            "master_worker": value.get("master_worker") is not False,
+            "chunk": value.get("chunk")}
 
 
 @router.put("/settings/dispatch")
 def set_dispatch_settings(body: dict, request: Request):
-    """自动派发的开关。只收 `auto`：chunk/protocol 等仍归配置文件管。"""
+    """自动派发与本机工人的开关。只收这两个键：chunk/protocol 等仍归配置文件管。"""
     m = manager(request)
+    patch = {}
     if "auto" in body:
-        m.config.save_dispatch({"auto": bool(body.get("auto"))})
+        patch["auto"] = bool(body.get("auto"))
+    if "master_worker" in body:
+        patch["master_worker"] = bool(body.get("master_worker"))
+    if patch:
+        m.config.save_dispatch(patch)
     value = m.config.dispatch_settings()
-    return {"auto": value.get("auto") is True, "chunk": value.get("chunk")}
+    return {"auto": value.get("auto") is True,
+            "master_worker": value.get("master_worker") is not False,
+            "chunk": value.get("chunk")}
 
 
 @router.post("/engine/release")

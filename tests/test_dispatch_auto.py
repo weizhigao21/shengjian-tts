@@ -210,10 +210,12 @@ def test_a_slave_result_lands_where_the_workflow_expects_it(manager, tmp_path):
 
 def test_settings_dispatch_roundtrip(tmp_path):
     with TestClient(create_app(tmp_path, runner=ControlledRunner())) as client:
-        assert client.get("/settings/dispatch").json() == {"auto": False, "chunk": None}
+        got = client.get("/settings/dispatch").json()
+        assert got["auto"] is False and got["master_worker"] is True, "本机工人默认开"
         answer = client.put("/settings/dispatch", json={"auto": True}).json()
-        assert answer["auto"] is True
-        assert client.get("/settings/dispatch").json()["auto"] is True
+        assert answer["auto"] is True and answer["master_worker"] is True
+        client.put("/settings/dispatch", json={"master_worker": False})
+        assert client.get("/settings/dispatch").json()["master_worker"] is False
 
 
 def test_submit_path_wires_auto_dispatch(tmp_path):

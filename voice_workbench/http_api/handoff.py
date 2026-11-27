@@ -19,6 +19,8 @@ def handoff_status(request: Request):
     if isinstance(dispatch, dict):
         # 勾选状态跟着轮询走：主电脑页一秒一次的 poll 里就有，不用单独请求。
         dispatch["auto"] = m.config.dispatch_auto()
+        dispatch["master_worker"] = m.config.dispatch_settings().get("master_worker") is not False
+        dispatch["local_worker"] = m.local_worker.snapshot()
     return answer
 
 

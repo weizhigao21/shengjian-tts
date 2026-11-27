@@ -81,6 +81,10 @@ class Manager(BatchExecution, InferenceTelemetry):
         # 自测：在同一台机器上把「入池 → 领活 → 批量推理 → 回传」跑一遍真活。
         # 它是唯一能在交付前回答「这台机器到底能不能扛 50 条」的东西。
         self.dispatch_selftest = DispatchSelfTest(self)
+        # 本机工人：主电脑也以 master-local 身份从池子认领任务，与从机并行消化。
+        # 闸门在 worker 内部（配置开关 + 连接开着 + 本机队列空闲），空闲时零开销。
+        from .dispatch.local_worker import LocalWorker
+        self.local_worker = LocalWorker(self)
         # 反过来那条路：这台电脑从别处拉。两端都在界面里点，不必再走浏览器。
         self.pull = PullState(self.root, project_root() if frozen() else None)
         self.store.recover()
@@ -505,6 +509,7 @@ class Manager(BatchExecution, InferenceTelemetry):
         self.models.close()
         self.dispatch_agent.stop()
         self.dispatch_selftest.stop()
+        self.local_worker.stop()
         self.handoff.stop()
         self.pull.close()
         self.audio_editor.close()
