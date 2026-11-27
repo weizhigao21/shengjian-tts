@@ -44,7 +44,7 @@ class FakeManager:
         self.store = SimpleNamespace(get=self.get,
                                      cancel=lambda job_id, generation=None: None)
 
-    def submit(self, title, voice, segments, overrides=None, inference_mode="auto"):
+    def submit(self, title, voice, segments, overrides=None, inference_mode="auto", dispatch_hidden=False):
         # 派活与自测共用 ManagerRuntime：任务固定带 inference_mode="batch"，
         # 不然凑不满 min_batch_size 时会整条悄悄落回原生引擎。
         if self.slow:

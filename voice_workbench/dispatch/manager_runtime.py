@@ -48,8 +48,12 @@ class ManagerRuntime:
         # 批量的启动门槛是 `min_batch_size`（生产配置里是 6），而派活任务默认只有
         # 4 条——`claim_batch` 凑不满 6 条就返回空，整条悄悄落到原生引擎逐条生成，
         # 慢 5–10 倍且没有任何报错。指定 batch 后门槛降为 2，4 条也能成批。
+        # dispatch_hidden：这类临时计算任务不是作品，执行端的「最近作品」
+        # 列表不显示——派一批 100 段会把列表刷满一屏（用户报过这个 bug）。
+        # 生成、缓存、回填全部照旧；音频照旧进内容寻址缓存供重派时复用。
         return self.manager.submit(f"{self.prefix}{title}", voice, segments,
-                                   overrides=overrides or None, inference_mode="batch")
+                                   overrides=overrides or None, inference_mode="batch",
+                                   dispatch_hidden=True)
 
     def progress(self, job_id: str) -> dict:
         job = self.manager.store.get(job_id)

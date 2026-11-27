@@ -79,7 +79,7 @@ class Store:
           CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, path TEXT, checksum TEXT);
         """)
         for table, fields in {
-            "jobs": {"deleted": "INTEGER NOT NULL DEFAULT 0", "script": "TEXT", "script_mentions": "TEXT", "editor_state": "TEXT", "auto_named": "INTEGER NOT NULL DEFAULT 0", "workflow_key": "TEXT", "workflow_closed": "INTEGER NOT NULL DEFAULT 0", "record_only": "INTEGER NOT NULL DEFAULT 0"},
+            "jobs": {"deleted": "INTEGER NOT NULL DEFAULT 0", "script": "TEXT", "script_mentions": "TEXT", "editor_state": "TEXT", "auto_named": "INTEGER NOT NULL DEFAULT 0", "workflow_key": "TEXT", "workflow_closed": "INTEGER NOT NULL DEFAULT 0", "record_only": "INTEGER NOT NULL DEFAULT 0", "dispatch_hidden": "INTEGER NOT NULL DEFAULT 0"},
             "segments": {"voice": "TEXT", "fingerprint": "TEXT", "batch_title": "TEXT",
                          "created": "REAL", "generation": "INTEGER NOT NULL DEFAULT 1",
                          "provenance": "TEXT", "source_id": "TEXT", "source_revision": "TEXT", "force_generate": "INTEGER NOT NULL DEFAULT 0",
@@ -122,16 +122,23 @@ class Store:
             self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
 
     def create(self, title, voice, fingerprint, segments, script=None, provenance=None, workflow_key=None,
-               record_only=False, delivery_ack=False, script_mentions=None, editor_state=None):
+               record_only=False, delivery_ack=False, script_mentions=None, editor_state=None,
+               dispatch_hidden=False):
+        """`dispatch_hidden`：派活/本机工人/自测的临时计算任务。
+
+        它们是工作记录不是作品——列表一律不显示（派一批 100 段会把从机的
+        「最近作品」刷满一屏），但生成、缓存、回填全部照旧。音频照旧进缓存：
+        内容寻址，同一段文字重派时直接命中，不必重算。
+        """
         job_id = uuid.uuid4().hex
         now = time.time()
         automatic = int(title.strip() in UNNAMED)
         title = work_title(title, script, now, segments)
         with self.lock, self.db:
-            self.db.execute("INSERT INTO jobs(id,title,voice,fingerprint,status,created,updated,script,script_mentions,editor_state,auto_named,workflow_key,record_only) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            self.db.execute("INSERT INTO jobs(id,title,voice,fingerprint,status,created,updated,script,script_mentions,editor_state,auto_named,workflow_key,record_only,dispatch_hidden) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (job_id, title, json.dumps(voice, ensure_ascii=False), fingerprint, "draft", now, now, script,
                              json.dumps(script_mentions or [], ensure_ascii=False), json.dumps(editor_state, ensure_ascii=False),
-                             automatic, workflow_key, int(record_only or bool(workflow_key))))
+                             automatic, workflow_key, int(record_only or bool(workflow_key)), int(dispatch_hidden)))
             if segments:
                 self.append(job_id, title, voice, fingerprint, segments, script, provenance,
                             workflow=bool(workflow_key) or record_only, delivery_ack=delivery_ack, script_mentions=script_mentions,
@@ -250,7 +257,7 @@ class Store:
                 COALESCE(SUM(CASE WHEN s.status='done' THEN 1 ELSE 0 END),0) AS completed,
                 COALESCE(SUM(CASE WHEN s.status='failed' THEN 1 ELSE 0 END),0) AS failed
                 FROM jobs j LEFT JOIN segments s ON s.job_id=j.id AND s.audio_deleted=0
-                WHERE j.deleted=0 AND (j.record_only=0 OR ?) GROUP BY j.id
+                WHERE j.deleted=0 AND (j.record_only=0 OR ?) AND j.dispatch_hidden=0 GROUP BY j.id
                 ORDER BY j.created DESC LIMIT ?""", (int(include_workflow), limit))]
             for job in jobs:
                 job["voice"] = json.loads(job["voice"])

@@ -93,7 +93,8 @@ class Manager(BatchExecution, InferenceTelemetry):
         self.batch.setup.ensure_scan()
 
     def submit(self, title, model_name, segments, overrides=None, job_id=None, script=None, workflow_key=None,
-               use_preset=True, record_only=False, delivery_ack=False, script_mentions=None, editor_state=None, inference_mode="auto"):
+               use_preset=True, record_only=False, delivery_ack=False, script_mentions=None, editor_state=None,
+               inference_mode="auto", dispatch_hidden=False):
         # Validation and enqueue must be atomic with model deletion/reconfiguration.
         with self.lock:
             if self.stopping.is_set():
@@ -105,10 +106,12 @@ class Manager(BatchExecution, InferenceTelemetry):
                     raise VoiceError("JOB_NOT_FOUND", str(exc), stage="工作流提交") from exc
             record_only = record_only or bool(workflow_key) or title in WORKFLOW_TITLES
             return self._submit(title, model_name, segments, overrides, job_id, script, workflow_key,
-                                use_preset, record_only, delivery_ack, script_mentions, editor_state, inference_mode)
+                                use_preset, record_only, delivery_ack, script_mentions, editor_state,
+                                inference_mode, dispatch_hidden)
 
     def _submit(self, title, model_name, segments, overrides=None, job_id=None, script=None, workflow_key=None,
-                use_preset=True, record_only=False, delivery_ack=False, script_mentions=None, editor_state=None, inference_mode="auto"):
+                use_preset=True, record_only=False, delivery_ack=False, script_mentions=None, editor_state=None,
+                inference_mode="auto", dispatch_hidden=False):
         if not segments or any(not s["text"].strip() for s in segments):
             raise VoiceError("EMPTY_TEXT", "文本不能为空", "检查字幕中的空白片段。", "提交")
         if job_id:
@@ -135,7 +138,8 @@ class Manager(BatchExecution, InferenceTelemetry):
                                   script_mentions=script_mentions, editor_state=editor_state)
             else:
                 job_id = self.store.create(title, voice, fingerprint, segments, script, provenance, workflow_key,
-                                           record_only, delivery_ack, script_mentions, editor_state)
+                                           record_only, delivery_ack, script_mentions, editor_state,
+                                           dispatch_hidden=dispatch_hidden)
             self._auto_dispatch(job_id)
             self.wake.set()
         return job_id
