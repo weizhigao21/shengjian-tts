@@ -46,6 +46,20 @@ def pairing_code(length=8):
     return "".join(ALPHABET[b % len(ALPHABET)] for b in os.urandom(length))
 
 
+# 连接端口与配对码跨重启固定（存 data/pairing/link.json）：从机记住的地址
+# 才不会在主电脑每次重启后失效。端口被占时本次回落随机端口，但**不覆盖**
+# 持久化的首选值——下次启动还会先试它。
+DEFAULT_LINK_PORT = 9177
+
+
+def _read_json(path):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def _address_score(address: str) -> int:
     """Prefer a real LAN address over tunnels, APIPA and emulator adapters.
 
@@ -304,6 +318,19 @@ class HandoffState:
         self.link_up(port)
         return self.assets_start(scope)
 
+    def _save_link_prefs(self, port=0, code="", fixed=False):
+        folder = self.data_dir / "pairing"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            prefs = _read_json(folder / "link.json")
+            prefs["code"] = code or prefs.get("code") or ""
+            if fixed and port:
+                prefs["port"] = int(port)
+            (folder / "link.json").write_text(
+                json.dumps(prefs, ensure_ascii=False, indent=1), encoding="utf-8")
+        except OSError:
+            pass                      # 存不进去就是退回旧行为：每次随机
+
     def link_up(self, port: int = 0):
         """只开连接：绑端口、发配对码。一个文件都不读，几百毫秒内可用。
 
@@ -322,8 +349,21 @@ class HandoffState:
             # 刚点了开启的人可能刚插上网线：地址缓存这一下必须作废，
             # 否则界面会拿一个旧答案让人去另一台电脑上填。
             forget_addresses()
+        prefs = _read_json(self.data_dir / "pairing" / "link.json")
+        if not port:
+            try:
+                port = int(prefs.get("port") or DEFAULT_LINK_PORT)
+            except (TypeError, ValueError):
+                port = DEFAULT_LINK_PORT
+        fallback = ""
         try:
             server = _make_server(self, port)
+        except OSError as exc:
+            # 首选端口被占（别的程序、或者上一个服务还没退干净）：本次回落
+            # 随机端口保证能用，但从机记住的地址就失效了——明说，别让人猜。
+            fallback = f"{exc}；本次改用随机端口，从机要重新粘一次地址"
+            server = _make_server(self, 0)
+        try:
             port_number = server.server_address[1]
             thread = threading.Thread(target=server.serve_forever, name="handoff-http", daemon=True)
             # 先把监听线程拉起来再登记：反过来的话，抛错就会留下一个已经
@@ -339,9 +379,15 @@ class HandoffState:
             self.note(f"连接开不起来：{exc}", "error")
             return self.status()
         with self.lock:
-            self.code = pairing_code()
+            # 配对码持久化：同一台从机记忆里的地址跨重启仍然有效。代码是
+            # 局域网内的入场券，长期复用略降门槛；真要踢掉某台机器，
+            # 设备卡上的「吊销」才是管这个的。
+            self.code = str(prefs.get("code") or pairing_code())
             self.port = port_number
             self.server, self.thread, self.link = server, thread, "on"
+        self._save_link_prefs(port=port_number, code=self.code, fixed=not fallback)
+        if fallback:
+            self.note(fallback, "warn")
         self.note(f"连接已开启：端口 {self.port}")
         # 发现应答只是方便；端口被人占着不该让「已经开好的连接」失败。
         responder = Responder(self._beacon, self.pairs, lambda: self.code)
