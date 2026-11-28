@@ -62,7 +62,13 @@ class BatchExecution:
                            "items": [{"text": item['text'], "language": LANGUAGES[item['voice']['language']], "output": str(path)}
                                      for item, path in zip(items, paths)]}
                 started = perf_counter()
-                self.execution_phase(slot, 'generating')
+                # 冷启动（进程要重新 spawn、导入 torch/qwen、加载权重）与普通生成
+                # 在界面上从来分不出来：两者都显示「生成中 0/N」。真机实测从机
+                # 首个批次要 40–70 秒，这段时间用户只能看到 GPU 空着、进度不动。
+                # 按「进程是否已预热」标出真实阶段，界面才能说「加载模型…」。
+                probe = getattr(self.batch.process, 'ready', None)
+                warm = bool(probe(settings, signature)) if callable(probe) else True
+                self.execution_phase(slot, 'generating' if warm else 'loading')
                 answer = self.batch.process.generate(settings, signature, payload, cancelled,
                     max(i['voice']['timeout'] for i in items))
                 elapsed = perf_counter() - started

@@ -259,6 +259,26 @@ class MasterHub:
     # -- 租约 --------------------------------------------------------------
     def _expire(self):
         now = self.clock()
+        # 「领走很久却没有一点进度」：冷启动占绝大多数（真机 40–70 秒），
+        # 但也可能是引擎卡死。给一条可见的事件，用户不必靠猜。
+        now = self.clock()
+        for task in self.tasks.values():
+            if task["state"] != p.RUNNING or task.get("stall_noted"):
+                continue
+            lease = float(task.get("lease_until") or 0)
+            if lease and lease < now:
+                continue                  # 租约已过期：下面的收回流程会说明情况
+            base = float(task.get("progress_at") or task.get("assigned") or task.get("updated") or 0)
+            if not base or now - base < 45 or int(task.get("done") or 0) > 0:
+                continue
+            task["stall_noted"] = True
+            who = task.get("slave_name") or task.get("slave") or "从机"
+            phase = task.get("phase") or ""
+            text = (f"{who} 领走的任务已 {int(now - base)} 秒没有进度（正在加载模型）"
+                    if phase == "loading" else
+                    f"{who} 领走的任务已 {int(now - base)} 秒没有进度，可能卡住了")
+            self.note(text, "warn")
+
         for task in self.tasks.values():
             if task["state"] == p.RUNNING and task["lease_until"] and task["lease_until"] < now:
                 # 只回到池子，不加罚：从机的租约到期可能是它在加载模型。
@@ -284,7 +304,6 @@ class MasterHub:
                 peer["online"] = False
             else:
                 self.peers.pop(key, None)
-
     def _can_do(self, task: dict, voices) -> bool:
         """这台从机能不能做这个任务。
 
@@ -483,6 +502,10 @@ class MasterHub:
         task["started_at"] = 0.0
         task["deadline"] = 0.0
         task["run_state"] = p.OFFERED
+        task["assigned"] = now          # 「领走后多久没进度」的计时起点
+        task["progress_at"] = now       # 最后一次「有进度」的时刻（done 变化即刷新）
+        task["stall_noted"] = False
+        task["phase"] = ""
         task["orphaned_at"] = 0.0
         peer["next_epoch"] = max(int(peer.get("next_epoch") or 1), task["epoch"] + 1)
 
@@ -599,6 +622,7 @@ class MasterHub:
         多一处需要两端同步的语义。
         """
         return {"id": task["id"], "epoch": int(task["epoch"]), "state": task["run_state"],
+                "phase": task.get("phase") or "",
                 "job": task.get("job", ""), "title": task["title"], "voice": task["voice"],
                 "overrides": task["overrides"],
                 "items": [{"id": item["id"], "idx": int(item["idx"]), "text": item["text"]}
@@ -607,7 +631,8 @@ class MasterHub:
                 "deadline": float(task.get("deadline") or 0.0)}
 
     def poll(self, slave: str, name: str = "", voices=None, run: str = "", epoch=0,
-             progress=None, protocol: int = p.PROTOCOL, metrics=None) -> dict:
+             progress=None, protocol: int = p.PROTOCOL, metrics=None,
+             phase: str = "", loaded=None) -> dict:
         """v3 的唯一入口：心跳、领活、续租都在这一次请求里。
 
         `run`/`epoch` 指「我手上这一批」；带上它表示续租而不是领新活。
@@ -627,6 +652,10 @@ class MasterHub:
             if isinstance(metrics, dict):
                 peer["metrics"] = metrics
                 peer["metrics_at"] = now
+            # 冷暖：批量模型是否已加载。冷机领到活要几十秒才出第一段，
+            # 界面必须说清楚，不然看起来就是「不动」。
+            if isinstance(loaded, bool):
+                peer["warm"] = loaded
             if peer.get("revoked"):
                 raise PermissionError("DISPATCH_REVOKED")
             if run:
@@ -636,9 +665,14 @@ class MasterHub:
                     task["updated"] = now
                     if progress is not None:
                         try:
-                            task["done"] = max(0, min(len(task["items"]), int(progress)))
+                            fresh = max(0, min(len(task["items"]), int(progress)))
                         except (TypeError, ValueError):
-                            pass
+                            fresh = int(task.get("done") or 0)
+                        if fresh != int(task.get("done") or 0):
+                            task["progress_at"] = now
+                        task["done"] = fresh
+                    if phase:
+                        task["phase"] = str(phase)
                     self._renew(task, now, self.lease_v3)
                     peer["state"] = p.BUSY
                     return {"run": self._run_view(task), "lease": self.lease_v3,
@@ -922,7 +956,10 @@ class MasterHub:
                     continue
                 entry = slaves.setdefault(task["slave"], {"id": task["slave"],
                                                           "name": task["slave_name"] or task["slave"],
-                                                          "running": 0, "done": 0, "total": 0})
+                                                          "running": 0, "done": 0, "total": 0,
+                                                          "phase": ""})
+                if task.get("phase"):
+                    entry["phase"] = task["phase"]
                 entry["running"] += 1
                 entry["done"] += task["done"]
                 entry["total"] += task["total"]
@@ -935,6 +972,7 @@ class MasterHub:
                                "protocol": int(peer.get("protocol") or 0),
                                "idle": round(max(0.0, self.clock() - float(peer.get("seen") or 0)), 1),
                                "limit": peer.get("limit"),
+                               "warm": peer.get("warm"),
                                "metrics": peer.get("metrics"),
                                "metrics_age": (round(self.clock() - float(peer.get("metrics_at") or 0), 1)
                                                if peer.get("metrics_at") else None)}

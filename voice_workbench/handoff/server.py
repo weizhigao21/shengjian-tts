@@ -954,7 +954,9 @@ class _Handler(BaseHTTPRequestHandler):
                                   run=str(value.get("run") or ""),
                                   epoch=value.get("epoch") or 0,
                                   progress=value.get("progress"),
-                                  metrics=value.get("metrics"))
+                                  metrics=value.get("metrics"),
+                                  phase=str(value.get("phase") or ""),
+                                  loaded=value.get("loaded"))
                 return self._json_body(answer, 200)
             if tail[0] == "run" and len(tail) == 3:
                 run, action = tail[1], tail[2]

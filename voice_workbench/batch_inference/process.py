@@ -75,6 +75,11 @@ class BatchProcess:
         finally:
             answers.put({"ok": False, "message": "批量后端进程已退出"})
 
+    def ready(self, settings, signature) -> bool:
+        """进程活着且权重签名一致 = 暖机。否则这一批要付 spawn/import/load。"""
+        with self.lock:
+            return bool(self.process and self.process.poll() is None and self.key == signature)
+
     def start(self, settings, signature):
         with self.lock:
             if self.process and self.process.poll() is None and self.key == signature:

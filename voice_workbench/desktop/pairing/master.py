@@ -448,6 +448,11 @@ class MasterPanel(QWidget):
             parts.append(f"内存 {ram[0]}/{ram[1]} GB")
         else:
             parts.append("内存 未采样")
+        warm = peer.get("warm")
+        if warm is True:
+            parts.append("批量模型已加载")
+        elif warm is False:
+            parts.append("冷启动（未加载模型）")
         line = " · ".join(parts)
         age = peer.get("metrics_age")
         if isinstance(age, (int, float)) and age > MetricsSampler.STALE_AFTER + 4:
@@ -486,9 +491,15 @@ class MasterPanel(QWidget):
             job = running.get(pid)
             if job:
                 done, total = job.get("done") or 0, job.get("total") or 0
-                line = f"{who} · 正在跑 {job.get('running') or 0} 单"
-                if total:
-                    line += f"，这一段已出 {done} / {total} 段"
+                phase = str(job.get("phase") or "")
+                if phase == "loading":
+                    # 冷启动：spawn+import+load 在这台机器上要几十秒，界面必须
+                    # 说「加载模型」，否则 0/N 的静止画面看起来就是死机。
+                    line = f"{who} · 正在加载模型（首次约 30–60 秒）"
+                else:
+                    line = f"{who} · 正在跑 {job.get('running') or 0} 单"
+                    if total:
+                        line += f"，这一段已出 {done} / {total} 段"
             else:
                 line = f"{who} · 已连上，等活"
                 voices = peer.get("voices") or []

@@ -80,6 +80,15 @@ class ManagerRuntime:
         # 于是「生成成功却交不回去」，界面上只有一句「音频文件不在磁盘上」。
         # 单测的 FakeRuntime 给的是全路径，正好把这个坑盖到真机才炸。
         root = self.manager.root
+        # 阶段：从本机槽位里取（loading/generating）。主端靠它区分「在加载模型」
+        # 与「在生成」——否则冷启动的几十秒只会显示成 0/N 的静止画面。
+        phases = {}
+        active = getattr(self.manager, "active", None) or {}
+        for slot in active.values():
+            if slot.get("job_id") == job.get("id"):
+                phases[(slot["job_id"], slot["index"])] = str(slot.get("phase") or "")
+        rank = {"loading": 0, "generating": 1}
+        boss = max((p for p in phases.values() if p in rank), key=lambda v: rank[v], default="")
         resolved = []
         for item in segments:
             audio = item.get("audio")
@@ -90,9 +99,17 @@ class ManagerRuntime:
             resolved.append({"idx": item["idx"], "status": item["status"],
                              "audio": audio, "error": item.get("error"),
                              "inference": item.get("inference"),
+                             "phase": phases.get((job.get("id"), item["idx"]), ""),
                              "seconds": item.get("generation_seconds")})
         return {"status": status, "completed": job.get("completed", 0), "total": job.get("total", 0),
-                "segments": resolved}
+                "phase": boss, "segments": resolved}
+
+    def warm(self) -> bool:
+        """本机批量模型是否已经加载（主端设备卡上的暖机/冷启动标记）。"""
+        try:
+            return bool(self.manager.batch.status(compact=True).get("loaded"))
+        except Exception:                  # noqa: BLE001 - 读不到就当冷
+            return False
 
     def set_batch_limit(self, size) -> bool:
         """主端在设备卡上设的「每批 N 条」：写入本机批量后端。返回是否真的变了。"""

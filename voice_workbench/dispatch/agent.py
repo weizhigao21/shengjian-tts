@@ -430,7 +430,7 @@ class Agent:
                 self._sleep(backoff)
                 backoff = min(30.0, backoff * 2)
 
-    def _poll(self, run: str = "", epoch=0, progress=None) -> dict:
+    def _poll(self, run: str = "", epoch=0, progress=None, phase: str = "") -> dict:
         """一次请求干三件事：报存活、领新活、给当前这一批续租。"""
         voices = self._voices()
         payload = {"slave": self._slave_id(), "name": self._name,
@@ -441,6 +441,12 @@ class Agent:
             payload.update({"run": run, "epoch": int(epoch)})
         if progress is not None:
             payload["progress"] = int(progress)
+        if phase:
+            payload["phase"] = str(phase)
+        try:
+            payload["loaded"] = bool(self.runtime.warm())
+        except Exception:                  # noqa: BLE001 - 冷热标记丢了不影响认领
+            pass
         try:
             payload["metrics"] = self.metrics.snapshot()
         except Exception:                  # noqa: BLE001 - 指标丢了不该影响认领
@@ -517,7 +523,8 @@ class Agent:
                 self.done = int(progress.get("completed") or 0)
             if self.clock() - last >= 2.0:
                 last = self.clock()
-                answer = self._poll(run=run_id, epoch=epoch, progress=self.done)
+                answer = self._poll(run=run_id, epoch=epoch, progress=self.done,
+                                    phase=str(progress.get("phase") or ""))
                 if not answer.get("run"):
                     # 主端已经收回这一批（超时被重派，或被吊销）。继续算只是白烧显存。
                     lost = True
@@ -542,6 +549,7 @@ class Agent:
         failed = [position for position, segment in enumerate(segments)
                   if segment.get("status") in ("failed", "cancelled")]
         uploaded, missing = [], []
+        sending = []
         for position, segment in enumerate(segments):
             item = items[position]
             if position in failed:
@@ -558,10 +566,19 @@ class Agent:
             backend = str((segment.get("inference") or {}).get("backend") or "")
             if backend:
                 entry["backend"] = backend
-            if self._send_item(run, item, path):
-                uploaded.append(entry)
-            else:
-                missing.append(item["id"])
+            sending.append((position, item, path, entry))
+        if sending:
+            # 上传并发：以前 8 条串行上传要 1–3 秒，这段时间引擎空转、主端也
+            # 收不到任何东西。4 路并发把它压到一拍以内；重传本身是幂等的
+            # （主端按 (run, item, sha256) 去重），并发安全。
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=4, thread_name_prefix="dispatch-upload") as pool:
+                results = list(pool.map(lambda job: self._send_item(run, job[1], job[2]), sending))
+            for (position, item, path, entry), ok in zip(sending, results):
+                if ok:
+                    uploaded.append(entry)
+                else:
+                    missing.append(item["id"])
         if failed and not uploaded:
             # 一条都没成：按失败报，带上第一条失败的原因。
             message = self._segment_error([segments[position] for position in failed])
