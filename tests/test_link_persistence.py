@@ -10,7 +10,18 @@ from __future__ import annotations
 import json
 import socket
 
+import pytest
+
 from voice_workbench.handoff.server import HandoffState
+
+
+@pytest.fixture(autouse=True)
+def _real_default_port(monkeypatch):
+    """conftest 给测试套件设了 SHENGJIAN_LINK_PORT=0（避开生产环境的 9177）。
+
+    这两个用例验的正是「读持久化端口」的逻辑，必须把覆盖撤掉。
+    """
+    monkeypatch.delenv("SHENGJIAN_LINK_PORT", raising=False)
 
 
 def prefs_of(tmp_path):

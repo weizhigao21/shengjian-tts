@@ -52,6 +52,22 @@ def pairing_code(length=8):
 DEFAULT_LINK_PORT = 9177
 
 
+def default_link_port() -> int:
+    """固定端口的默认值。环境变量 `SHENGJIAN_LINK_PORT` 可覆盖——
+
+    测试套件必须把它设成 0（随机端口）：Windows 的 SO_REUSEADDR 允许两个
+    套接字共享同一端口，测试的临时主端会「绑上」生产主端正在用的 9177，
+    请求被路由到生产实例、配对码对不上（实测 HTTP 403）。
+    """
+    raw = os.environ.get("SHENGJIAN_LINK_PORT")
+    if raw is None:
+        return DEFAULT_LINK_PORT
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_LINK_PORT
+
+
 def _read_json(path):
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
@@ -351,10 +367,13 @@ class HandoffState:
             forget_addresses()
         prefs = _read_json(self.data_dir / "pairing" / "link.json")
         if not port:
+            preferred = default_link_port()
             try:
-                port = int(prefs.get("port") or DEFAULT_LINK_PORT)
+                port = int(prefs.get("port") or preferred)
             except (TypeError, ValueError):
-                port = DEFAULT_LINK_PORT
+                port = preferred
+            if preferred == 0:
+                port = 0                     # 测试通道：完全随机，不读持久化端口
         fallback = ""
         try:
             server = _make_server(self, port)

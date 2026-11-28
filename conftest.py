@@ -44,6 +44,11 @@ import shutil
 import stat
 import sys
 import tempfile
+
+# 固定连接端口（0.18.7+）在测试里必须关掉：Windows 的 SO_REUSEADDR 允许两个
+# 套接字共享同一端口，测试的临时主端会「绑上」生产主端正用着的 9177，请求被
+# 路由到生产实例、配对码对不上（实测 HTTP 403）。设成 0 即随机端口。
+os.environ.setdefault("SHENGJIAN_LINK_PORT", "0")
 import time
 from pathlib import Path
 

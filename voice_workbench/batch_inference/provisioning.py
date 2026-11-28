@@ -88,7 +88,11 @@ class BatchSetup:
         if key == self.last_scan_key:
             return
         self.last_scan_key = key
-        if candidate != self.backend.settings or all((candidate.python, candidate.model_dir, candidate.source_model)):
+        # 后端已就绪且配置一致 → 什么都不用做。以前 `all(...)` 让「环境齐全」
+        # 这个事实每次文件指纹变化都触发一次完整检测，和「等引擎空闲」叠加
+        # 就是永动机：检测在等队列清空，队列在等后端就绪。
+        if candidate != self.backend.settings or (self.backend.reason and all(
+                (candidate.python, candidate.model_dir, candidate.source_model))):
             self.start('detect')
 
     def start(self, action='all', source_model='', device=None, source='modelscope', runtime_source='mirror'):
@@ -308,6 +312,17 @@ class BatchSetup:
         return str(root)
 
     def _apply(self, candidate, original):
+        # 检测（detect）不碰文件、也不重启引擎：候选与当前配置一致时直接收工。
+        #
+        # 这里曾经是死锁的源头：以前一律「等引擎空闲再关联」，而批量后端
+        # 不可用时本地队列正卡在原生回退里（active 永不清空）——检测线程与
+        # 任务队列互相等待，界面永远显示「批量环境正在检测或安装」。一致性
+        # 捷径把这条常见路径上的等待整个摘掉；真有差异时也给了上限，不再
+        # 无限挂着。
+        if candidate.model_dump() == self.backend.settings.model_dump():
+            return
+        deadline = time.monotonic() + 180
+        waiting = False
         while True:
             self.check_cancel()
             with self.backend.manager.lock:
@@ -321,7 +336,12 @@ class BatchSetup:
                 except VoiceError as exc:
                     if exc.code != 'ENGINE_BUSY':
                         raise
-            self.update(status='waiting', speed_bps=0, message='文件已就绪，等待当前任务结束后自动关联…')
+            if not waiting:
+                waiting = True
+                self.update(status='waiting', speed_bps=0, message='文件已就绪，等待当前任务结束后自动关联…')
+            if time.monotonic() > deadline:
+                # 明确失败比永远「检测中」好：界面给出可操作的原因。
+                raise TimeoutError('等待本机任务结束超时（180 秒）；请先停止正在生成的片段，再点「自动检测」')
             self.event.wait(.5)
 
     def _run(self, action, candidate, selected, source, original):

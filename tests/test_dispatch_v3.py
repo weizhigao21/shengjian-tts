@@ -417,7 +417,8 @@ def test_plan_uses_the_configured_chunk_unless_told_otherwise(tmp_path):
 
     sized = MasterHub(tmp_path / "b", settings={"chunk": 3})
     sized.plan("作品", "voice-1", None, texts)
-    assert sized.snapshot()["total"] == 3
+    sizes = sorted(len(task["items"]) for task in sized.tasks.values())
+    assert sizes == [3, 4], "7 条按 3 切会剩 1 条尾巴，并回上一组（1 条任务在批量后端凑不成批）"
     explicit = sized.plan("另一个", "voice-1", None, texts, chunk=1)
     assert len(explicit["created"]) == 7, "明确传了就按传的"
     # 越界收口：上限是批量后端的 8。

@@ -174,7 +174,11 @@ class BatchBackend:
                         and not unsupported(candidate["voice"], candidate["text"], self.settings)
                         and group_key(candidate["voice"]) == key)
             warm = self.status()['loaded'] and self.process.key == model_signature(self.settings, self.versions)
-            minimum = 2 if warm or item.get('inference_mode') == 'batch' else self.settings.min_batch_size
+            # 显式指定 batch 时门槛降到 1：派活任务的尾巴可能只剩一条，而
+            # 纯批量从机**没有原生引擎可用**——卡在「1 条不合批」上，任务会
+            # 失败、回池子、再失败，永远出不来。冷加载一条线的开销比永远
+            # 出不来小得多。
+            minimum = 1 if item.get('inference_mode') == 'batch' else (2 if warm else self.settings.min_batch_size)
             # A degraded batch is smaller than the startup threshold by design:
             # holding the configured minimum here would send every row to the
             # native engine, which is the fallback the trim was meant to avoid.

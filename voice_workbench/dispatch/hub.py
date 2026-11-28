@@ -203,6 +203,11 @@ class MasterHub:
             if text.strip():
                 items.append({"idx": index, "text": text})
         created, reused, fresh = [], 0, []
+        # 尾巴只有 1 条时并回上一组：1 条的一组在批量后端里凑不成批，纯批量
+        # 从机（没有原生引擎）会卡在它上面——失败、回池子、再失败，永远出不来。
+        # 8 条上限内合并一组对吞吐没有影响，却让每个任务都至少能成批。
+        if len(items) > chunk and len(items) % chunk == 1:
+            chunk += 1
         with self.lock:
             for start in range(0, len(items), chunk):
                 piece = [dict(part) for part in items[start:start + chunk]]
