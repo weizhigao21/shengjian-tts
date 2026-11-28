@@ -104,6 +104,26 @@ def test_deadline_returns_a_stuck_run_to_the_pool(tmp_path):
     assert hub.poll("slave-b", "LAPTOP") is not None
 
 
+def test_peer_is_cooled_down_after_three_failures(tmp_path):
+    hub = MasterHub(tmp_path)
+    tasks = _plan(hub, [{"idx": 1, "text": "一"}, {"idx": 2, "text": "二"}])["created"]
+
+    # 前两次把第一条在同一台机器上失败掉；第三次 poll 会先判死第一条，
+    # 再把第二条交给 A——这一次失败让 peer 累计到 3 次，触发冷却。
+    for _ in range(3):
+        run = hub.poll("slave-a", "STUDIO")["run"]
+        hub.start("slave-a", run["id"], run["epoch"])
+        hub.commit("slave-a", run["id"], run["epoch"], [], "failed", "模型失败")
+    assert hub.tasks[tasks[0]]["state"] == p.FAILED
+    peer = hub.peers["slave-a"]
+    assert peer["cooldown_until"] > hub.clock()
+    assert hub.poll("slave-a", "STUDIO")["run"] is None
+
+    # 冷却只影响坏机器；另一台从机还能接手。
+    other = hub.poll("slave-b", "LAPTOP")["run"]
+    assert other is not None and other["id"] == tasks[1]
+
+
 def test_cancel_job_takes_a_running_task_away(tmp_path):
     hub = MasterHub(tmp_path)
     ident = _plan(hub, [{"idx": 1, "text": "一"}])["created"][0]

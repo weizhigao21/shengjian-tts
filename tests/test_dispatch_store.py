@@ -101,6 +101,34 @@ def test_prune_drops_only_old_finished_tasks(tmp_path):
     assert todo_id in again.tasks, "没跑完的任务永远不清"
 
 
+def test_a_stale_revision_cannot_overwrite_a_newer_one(tmp_path):
+    """两个进程同时改一条：后知后觉的那个必须放弃，而不是盖掉新租约。"""
+    store = DispatchStore(tmp_path)
+    task = {"id": "t-1", "state": "queued", "updated": 1.0}
+    rev = store.save_task(task)
+    task["state"] = "running"
+    assert store.save_task(task, expect_rev=rev - 1) == 0
+    assert store.get("t-1")["state"] == "queued"
+
+    task["state"] = "running"
+    fresh = store.save_task(task, expect_rev=rev)
+    assert fresh > rev and store.get("t-1")["state"] == "running"
+
+
+def test_a_old_terminal_task_is_evicted_from_memory_too(tmp_path):
+    """只清收件箱不够：长跑时内存里的终态任务也要按保留期退场。"""
+    import time
+
+    hub = MasterHub(tmp_path)
+    ident = plan(hub, texts=("完成",), job="j-mem")["created"][0]
+    task = hub.tasks[ident]
+    task["state"] = p.DONE
+    task["updated"] = time.time() - 8 * 86400
+    hub.store.save_task(task)
+    hub.snapshot()          # snapshot 触发 _expire 与一小时一次的 GC
+    assert ident not in hub.tasks
+
+
 def test_a_broken_database_is_quarantined_and_work_continues(tmp_path):
     root = tmp_path / "dispatch"
     root.mkdir(parents=True)

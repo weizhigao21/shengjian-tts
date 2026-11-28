@@ -71,23 +71,23 @@
 | 编号 | 问题 | 位置 | 影响 | 状态 |
 |---|---|---|---|---|
 | P1-1 | deadline 无人执行；取消只撤 queued；无命令队列 | `hub.py` start/_expire/cancel_job | 卡死任务永久 RUNNING；取消后仍回填 | 已验证 |
-| P1-2 | 无 `peers_tried` / peer 冷却 / 失败归因 | `hub.py` _take/_assign/commit | 一台坏机器可连续吃掉 3 次尝试 | 已实现，待补冷却用例 |
+| P1-2 | 无 `peers_tried` / peer 冷却 / 失败归因 | `hub.py` _take/_assign/commit | 一台坏机器可连续吃掉 3 次尝试 | 已验证（peer 冷却用例） |
 | P1-3 | 租约到期立即回池，`upload_grace` 未使用；从机无断点 | `hub.py` _expire、`agent.py` | 已生成未传的重算；从机重启整批重算 | 已实现，待真机验证 |
 | P1-4 | 无音频合法性校验 | `hub.py` upload | 坏 wav 进入 received，任务仍 DONE | 已验证 |
 | P1-5 | 进度覆盖、adopted/skipped 仅进程内计数、throughput 取插入序 | `hub.py` poll/_return/snapshot | 已收条数归零；跨会话数字对不上 | 已实现，现有回填用例通过 |
 | P1-6 | 上传在全局锁内写盘；`.part` 文件名不唯一 | `hub.py` upload/accept_result | 上传峰值阻塞所有 peer 心跳 | 已实现，待并发压测 |
-| P1-7 | 跨进程写为 last-writer-wins，`_expire` 盲写 | `store.py` save_task、`hub.py` _expire | 多进程时覆盖新租约/epoch | 已实现条件过期，待跨进程用例 |
+| P1-7 | 跨进程写为 last-writer-wins，`_expire` 盲写 | `store.py` save_task、`hub.py` _expire | 多进程时覆盖新租约/epoch | 已验证（陈旧修订号被拒） |
 | P1-8 | `revoke` 无 HTTP 入口；enroll 可轮换 token；配对码持久化 | `hub.py` enroll/revoke、`server.py` | 无法从界面踢设备；持码者可顶替身份 | 部分完成：revoke 路由已补，配对码/TLS 仍遗留 |
-| P1-9 | 本地工人任一段失败即整单失败，不上传已成功的段 | `local_worker.py` _run_task | 一条坏文本白算 7 段 | 已实现，待补部分成功用例 |
+| P1-9 | 本地工人任一段失败即整单失败，不上传已成功的段 | `local_worker.py` _run_task | 一条坏文本白算 7 段 | 已验证（部分成功用例） |
 
 ### P2：性能、维护与扩展
 
 | 编号 | 问题 | 位置 | 影响 | 状态 |
 |---|---|---|---|---|
 | P2-1 | 一 peer 一单；无容量/显存/长度配对/优先级/aging | `hub.py` _take | 强卡闲置、弱卡 OOM、padding 浪费 | 遗留 |
-| P2-2 | 7 天任务全量驻留；`order` 只增不减；inbox 无 GC；save_tasks 伪批量 | `hub.py`、`store.py` | 长期运行内存/IO/磁盘线性增长 | 部分完成：order/inbox 已裁剪，磁盘 prune 仍遗留 |
+| P2-2 | 7 天任务全量驻留；`order` 只增不减；inbox 无 GC；save_tasks 伪批量 | `hub.py`、`store.py` | 长期运行内存/IO/磁盘线性增长 | 已验证（order/inbox/内存/账本均回收） |
 | P2-3 | hub 1006 行、v2/v3 双写路径、无类型模型、死代码 | `hub.py` | 新人按文档误判，改一处要动两套 | 遗留 |
-| P2-4 | 缺崩溃/并发/坏音频/陈旧 spec/手动派发/deadline 用例 | `tests/` | 上述缺陷无法被 CI 拦住 | 部分完成：新增 7 条回归，崩溃/冷却/规模仍缺 |
+| P2-4 | 缺崩溃/并发/坏音频/陈旧 spec/手动派发/deadline 用例 | `tests/` | 上述缺陷无法被 CI 拦住 | 部分完成：新增 peer 冷却、CAS、本机部分成功；并发/崩溃仍缺 |
 | P2-5 | `dispatch.protocol=2` 只拦 enroll，poll/run 仍走 v3 | `server.py` | 回滚开关名不副实 | 已验证 |
 
 ## 5. 修复方案
@@ -198,11 +198,12 @@
 
 每项修复至少补一条回归用例。当前已自动化覆盖：
 
-- `tests/test_dispatch_fixes.py`：身份键（指纹/标题）、失败重派且不重算已收回执、旧 run 不串新批、陈旧 spec、坏音频、deadline 回收、取消运行中任务。
+- `tests/test_dispatch_fixes.py`：身份键（指纹/标题）、失败重派且不重算已收回执、旧 run 不串新批、陈旧 spec、坏音频、deadline 回收、取消运行中任务、peer 连续失败冷却。
 - `tests/test_handoff.py`：batch 不带 `tasks.sqlite3`（full 才带）、batch 接收保留从机本机音色与模板。
-- `tests/test_dispatch.py` / `test_dispatch_v3.py` / `test_dispatch_store.py` / `test_local_worker.py`：主路径、账本、本机工人、v2/v3 协议回退。
+- `tests/test_dispatch_store.py` / `test_local_worker.py`：陈旧修订号拒写、终态任务内存回收、本机工人部分成功后交回。
+- `tests/test_dispatch.py` / `test_dispatch_v3.py`：主路径、v2/v3 协议回退。
 - `tests/test_selftest.py`：50 条池子回环；夹具已改为真实 WAV，确保音频校验不会误杀。
-- 尚未自动化：HTTP 手动派发暂停、peer 冷却、上传宽限续传、从机崩溃续跑、跨进程 CAS、并发上传压测。
+- 尚未自动化：HTTP 手动派发暂停、上传宽限续传、从机崩溃续跑、并发上传压测、规模用例。
 
 基线命令（PowerShell）：
 
@@ -211,7 +212,7 @@ cd E:\code\集成文本生语音程序
 .venv\Scripts\python.exe -m pytest tests/test_dispatch.py tests/test_dispatch_v3.py tests/test_dispatch_store.py tests/test_dispatch_auto.py tests/test_dispatch_return.py tests/test_dispatch_link.py tests/test_dispatch_fixes.py tests/test_local_worker.py tests/test_handoff.py -q
 ```
 
-本轮实测：合并运行 dispatch/handoff/自测/边界/服务/UI 共 19 个测试文件，`218 passed`（1 条依赖库弃用警告）。其中 dispatch/handoff 核心组 148 条，`test_handoff.py + test_dispatch_fixes.py` 52 条。
+本轮实测：合并运行 dispatch/handoff/自测/边界/服务/UI 共 19 个测试文件，`222 passed`（1 条依赖库弃用警告）。其中 `test_handoff.py + test_dispatch_fixes.py` 53 条。
 
 ## 7. 进度记录
 
@@ -223,6 +224,8 @@ cd E:\code\集成文本生语音程序
 | 2026-11-28 | 修复被新 WAV 校验暴露的测试夹具 | `test_selftest.py` 改真实 WAV；边界/服务/UI 组 44 passed |
 | 2026-11-28 | 汇总回归（dispatch/handoff/自测/边界/服务/UI） | 218 passed, 1 warning |
 | 2026-11-28 | P2-2/P2-4/P2-5 | order/inbox 已裁剪、回归已补、v2 回滚已验证；其余遗留 |
+| 2026-11-29 | 补 peer 冷却、陈旧修订号、本机部分成功用例 | 30 passed（相关三文件） |
+| 2026-11-29 | P2-2 完成内存/账本回收 | 汇总回归 222 passed, 1 warning |
 
 ## 8. 风险与回滚
 
@@ -234,7 +237,6 @@ cd E:\code\集成文本生语音程序
 
 - P2-1 调度策略（容量/长度配对/优先级/aging）未做；当前仍是任务级 FIFO、一 peer 一单。
 - P2-3 `hub.py` 拆分与类型模型未做；v2/v3 写入路径仍共用一份状态机。
-- P1-2 peer 冷却、P1-6 并发上传、P1-7 跨进程 CAS 只有实现，缺针对性用例/压测。
-- P1-8 配对码持久化、速率限制、`0.0.0.0`/HTTP 明文边界未收紧；只补了 revoke 入口与轮换警告。
-- 崩溃续跑只在本机工人/从机 Agent 主路径验证到单元级，未做真机 kill -9 恢复演练。
+- P1-3 的上传宽限与从机断点续跑只做到实现级，缺真机 kill 恢复演练。
+- P1-6 并发上传只有实现，缺 4 路并发压测；P1-8 配对码持久化、速率限制、`0.0.0.0`/HTTP 明文边界未收紧。
 - 工作区尚未提交 git；上述修改需作为一个独立提交（建议先跑完整 `pytest tests/ -q`）。

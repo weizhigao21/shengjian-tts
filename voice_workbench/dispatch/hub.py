@@ -499,6 +499,7 @@ class MasterHub:
                       if ident in self.tasks and self.tasks[ident]["state"] in (p.QUEUED, p.RUNNING)]
         if now - self._gc_at > 3600:
             self._gc_at = now
+            self.store.prune()
             self._gc_inbox(now)
         # 从机关掉窗口后不再来认领。留着它的记录会让主端一直显示「1 台在等」，
         # 而那边其实早就关掉了。
@@ -515,15 +516,21 @@ class MasterHub:
                 self.peers.pop(key, None)
 
     def _gc_inbox(self, now: float) -> None:
-        """收件箱不是永久备份：终态任务超过 7 天就删掉它的临时目录。"""
+        """终态任务超过保留期：收件箱、内存任务与账本行一起回收。
+
+        只删文件不删内存，长跑一周后 `tasks` 仍会按每次派活增长；账本同理。
+        `order` 在调用前已经裁成 queued/running，所以这里删任务不会留下悬空 id。
+        """
         keep = 7 * 24 * 3600
-        for task in self.tasks.values():
+        for ident, task in list(self.tasks.items()):
             if task["state"] not in (p.DONE, p.FAILED, p.CANCELLED):
                 continue
             stamp = float(task.get("updated") or 0)
             if not stamp or now - stamp < keep:
                 continue
-            shutil.rmtree(self.inbox / task["id"], ignore_errors=True)
+            shutil.rmtree(self.inbox / ident, ignore_errors=True)
+            self.tasks.pop(ident, None)
+            self._written.pop(ident, None)
 
     def _can_do(self, task: dict, voices) -> bool:
         """这台从机能不能做这个任务。

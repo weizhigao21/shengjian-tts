@@ -148,6 +148,35 @@ def test_worker_skips_voices_it_does_not_have(manager):
     assert hub.snapshot()["counts"][p.QUEUED] == 1
 
 
+def test_partial_local_failure_still_returns_the_good_segments(manager):
+    """一条坏文本不该让同批已经算好的音频白跑。"""
+    hub = manager.handoff.hub
+    job = manager.store.create("作品", {"id": "voice-1"}, "fp-voice-1",
+                               [{"text": "一"}, {"text": "二"}])
+    hub.plan("作品", "voice-1", None,
+             [{"idx": 1, "text": "一"}, {"idx": 2, "text": "二"}], chunk=2, job=job)
+    ident = hub.task_list(job=job)[0]["id"]
+
+    def submit(title, voice, segments, overrides=None, **kwargs):
+        local = manager.store.create(title, {"id": "voice-1"}, "fp-voice-1", segments)
+        _, first = manager.store.next(local)
+        make_wav(manager.root / "audio" / f"{local[:8]}-{first['idx']}.wav")
+        manager.store.finish(local, first["idx"],
+                             audio=f"{local[:8]}-{first['idx']}.wav")
+        _, second = manager.store.next(local)
+        manager.store.finish(local, second["idx"], error="模型失败")
+        return local
+
+    manager.submit = submit
+    w = worker(manager)
+    assert w._tick() is True
+
+    task = hub.tasks[ident]
+    assert len(task["received"]) == 1, "好的那段要交回主端账本"
+    assert task["state"] == p.QUEUED, "缺的那段回池子重排，不是整单判死"
+    assert manager.store.get(job)["segments"][0]["status"] == "done"
+
+
 def test_lease_is_renewed_while_the_local_job_runs(manager, tmp_path):
     """生成本来就可能超过 90 秒租约（冷加载）：续租必须跟得上。
 
