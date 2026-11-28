@@ -346,6 +346,33 @@ class MasterHub:
                 idxs.update(int(item["idx"]) for item in task.get("items") or [])
             return {job: sorted(idxs) for job, idxs in mapping.items()}
 
+    def cancel_job(self, job: str) -> int:
+        """作品取消了：池子里它还没开算的任务一并撤下。
+
+        以前取消只改作品库，池子照旧把任务发给工人——它们算完回填到一个
+        已取消的作品里，纯属给废活打工（0.18.8 真机：两台机器都在给两个
+        已取消的作品干活，界面看起来「都在生成却没有产出」）。在算的
+        （running）不动：那是别人手上的活，让它跑完，租约到期也不会再派。
+        """
+        target = str(job or "")
+        if not target:
+            return 0
+        with self.lock:
+            self._sync()
+            cancelled = 0
+            for task in self.tasks.values():
+                if task.get("job") != target or task["state"] != p.QUEUED:
+                    continue
+                task["state"] = p.CANCELLED
+                task["run_state"] = "abandoned"
+                task["error"] = task.get("error") or "作品已取消"
+                task["updated"] = self.clock()
+                self._save(task)
+                cancelled += 1
+            if cancelled:
+                self.note(f"作品取消，池子里撤下 {cancelled} 个任务", "warn")
+            return cancelled
+
     def set_peer_metrics(self, slave: str, metrics) -> None:
         """把一台设备的资源快照挂到 peer 上（本机工人用它上报主电脑自己的指标）。
 

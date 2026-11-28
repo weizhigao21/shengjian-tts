@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from voice_workbench.dispatch import protocol as p
 from voice_workbench.dispatch.auto import dispatch_submission, resume_dispatched
 from voice_workbench.dispatch.hub import MasterHub
 from voice_workbench.api import create_app
@@ -255,3 +256,65 @@ def test_submit_path_wires_auto_dispatch(tmp_path):
         answer = client.post("/jobs", json={"voice_id": voice["id"], "segments": [{"text": "本地的"}]})
         assert answer.status_code == 202
         assert manager.handoff.hub.snapshot()["total"] == 1
+
+
+# -- 执行端的临时任务不许再被分流（自我递归） ----------------------------------
+
+
+def test_worker_jobs_are_never_dispatched_again(tmp_path):
+    """本机工人/派活的临时计算任务走 `_submit` 时不许再被自动派发。
+
+    再派一次会把它的分段暂停、推进池子——工人等在池子里等自己的活，
+    自我递归，两台机器一起空转（0.18.8 真机复现）。
+    """
+    from voice_workbench.manager import Manager
+    from test_service import ControlledRunner
+
+    voice = clone_and_design_voice(tmp_path)
+    manager = Manager(tmp_path / "data", runner=ControlledRunner())
+    try:
+        manager.config.save_voice(voice)
+        manager.config.save_dispatch({"auto": True})
+        manager.handoff.link = "on"
+        manager.handoff.hub.peers["slave-a"] = {
+            "id": "slave-a", "name": "STUDIO", "online": True,
+            "seen": time.time(), "voices": [voice["id"]],
+        }
+        worker_job = manager.submit("[主电脑] 派来的", voice["id"], [{"text": "一"}, {"text": "二"}],
+                                    inference_mode="batch", dispatch_hidden=True)
+        assert manager.handoff.hub.snapshot()["total"] == 0, "工人的临时任务不该进池子"
+        assert all(row["queue_paused"] == 0
+                   for row in manager.store.get(worker_job)["segments"]), "它必须在本地跑"
+
+        normal_job = manager.submit("用户自己的作品", voice["id"], [{"text": "三"}])
+        assert manager.handoff.hub.snapshot()["total"] == 1, "普通作品照常分流"
+        assert all(row["queue_paused"] == 1
+                   for row in manager.store.get(normal_job)["segments"])
+    finally:
+        manager.close()
+
+
+def test_cancelling_a_work_withdraws_its_pool_tasks(tmp_path):
+    """取消作品要把池子里它还没开算的任务一起撤下，别让工人给废活打工。"""
+    from voice_workbench.manager import Manager
+    from test_service import ControlledRunner
+
+    voice = clone_and_design_voice(tmp_path)
+    manager = Manager(tmp_path / "data", runner=ControlledRunner())
+    try:
+        manager.config.save_voice(voice)
+        manager.config.save_dispatch({"auto": True})
+        manager.handoff.link = "on"
+        manager.handoff.hub.peers["slave-a"] = {
+            "id": "slave-a", "name": "STUDIO", "online": True,
+            "seen": time.time(), "voices": [voice["id"]],
+        }
+        job = manager.submit("要取消的作品", voice["id"], [{"text": "一"}, {"text": "二"}])
+        hub = manager.handoff.hub
+        assert hub.snapshot()["counts"][p.QUEUED] == 1
+
+        manager.cancel(job)
+        assert hub.snapshot()["counts"][p.QUEUED] == 0, "排队任务已撤下"
+        assert sum(1 for task in hub.tasks.values() if task["state"] == p.CANCELLED) == 1
+    finally:
+        manager.close()

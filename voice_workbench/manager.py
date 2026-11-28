@@ -153,9 +153,27 @@ class Manager(BatchExecution, InferenceTelemetry):
         """
         try:
             from .dispatch.auto import dispatch_submission
-            dispatch_submission(self, self.store.get(job_id))
+            job = self.store.get(job_id)
+            if job is None or job.get("dispatch_hidden"):
+                # 派活/本机工人的临时计算任务**不再分流**：它是执行端为了让
+                # 本机引擎算这一段而建的工作，再派一次会把它的分段暂停、推进
+                # 池子——工人于是等在池子里等自己的活，自我递归，谁也动不了
+                # （0.18.8 真机复现：本机工人卡死、两台机器都空转）。
+                return
+            dispatch_submission(self, job)
         except Exception as exc:          # noqa: BLE001 - 分流坏了不能连累本地生成
             print(f"[dispatch] auto 分流失败，本单回本地生成: {exc}", flush=True)
+
+    def cancel_pool_for(self, job_id):
+        """作品取消了：池子里它还没开算的任务一并撤下，别让工人给废活打工。"""
+        hub = getattr(getattr(self, "handoff", None), "hub", None)
+        if hub is None:
+            return 0
+        try:
+            return hub.cancel_job(job_id)
+        except Exception as exc:               # noqa: BLE001 - 撤任务失败不该连累取消
+            print(f"[dispatch] 撤下已取消作品的任务失败: {exc}", flush=True)
+            return 0
 
     def resume_dispatched(self, mapping):
         """池子清空了：被派走的片段取消暂停，本地队列把它们捡起来。
@@ -177,6 +195,8 @@ class Manager(BatchExecution, InferenceTelemetry):
                     elif slot in self.runners:
                         self.runners[slot].interrupt()
             self.workflow_audio.cancelled(job_id, generation)
+        # 锁外再撤池子任务：hub.cancel_job 会做账本写入，别占着推理锁。
+        self.cancel_pool_for(job_id)
 
     def retry(self, job_id):
         with self.lock:

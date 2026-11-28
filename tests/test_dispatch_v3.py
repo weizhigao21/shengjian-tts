@@ -413,7 +413,8 @@ def test_plan_uses_the_configured_chunk_unless_told_otherwise(tmp_path):
     texts = ["一", "二", "三", "四", "五", "六", "七"]
     default = MasterHub(tmp_path / "a")
     default.plan("作品", "voice-1", None, texts)
-    assert default.snapshot()["chunk"] == 4 and default.snapshot()["total"] == 2
+    # 默认 8 条一组（与「每批最多 8 条」对齐；4 条一组时批量永远用不满上限）
+    assert default.snapshot()["chunk"] == 8 and default.snapshot()["total"] == 1
 
     sized = MasterHub(tmp_path / "b", settings={"chunk": 3})
     sized.plan("作品", "voice-1", None, texts)
