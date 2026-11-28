@@ -1,0 +1,240 @@
+# 主从模式优化方案与修复记录
+
+- 状态：第一轮完成（P0 全部落地，P1 大部分落地；剩余项见状态表）
+- 建立时间：2026-11-28
+- 范围：`voice_workbench/dispatch/`（控制面）+ `voice_workbench/handoff/`（数据面）
+- 基线：`98059db`（v0.19.1），`tests/test_dispatch*.py` 59 项通过
+- 关联设计：`docs/DISPATCH_V3.md`
+
+## 1. 总体评价
+
+当前实现是一套**协议层质量较高、控制面主路径可用，但 v3 迁移尚未完成**的局域网主从系统。
+
+做得好的部分：
+
+- 长期 token + epoch + sha256 回执 + 幂等 claim + SQLite 账本，构成了「同一段不会被两台机器同时写坏」的基础。
+- `plan` / `claim` / `upload` / `commit` 主路径有真实 HTTP 测试；注释把每条规则的失效场景写清楚了。
+- 主端与从端的职责边界基本正确：主端拥有 spec、调度与租约，从端只负责执行与安装，回填由注入的 `ResultAdopter` 完成。
+
+尚未完成的部分：
+
+- 调度仍是「一个任务一个 run、一台从机一次一单」，没有容量、长度配对、优先级与 aging。
+- 文档承诺的 deadline、peer 冷却、逐项状态、命令队列、Bundle 差量资产、从机断点恢复，代码里大多没有落地。
+- 状态有三份（hub 内存、`dispatch.sqlite3`、作品库 `tasks.sqlite3`），但缺少 per-item 状态与 reconcile，`received` 与 `adopted` 没有逐项闭环。
+- 数据面的 `batch` 交接会把主端的 `config.json` / `tasks.sqlite3` 镜像到从机，可能覆盖从机自己的作品与音色。
+
+结论：适合「1 主 + 1~3 从、有人值守、任务量中等」；不适合无人值守、长时间大批量、或从机同时作为用户工作机的场景。
+
+## 2. 目标与非目标
+
+### 目标
+
+1. 消除「结果静默错配」：旧 run、旧 spec、坏音频不得装进当前作品。
+2. 消除「失败即永久卡死」：失败任务可重派，卡死任务能被 deadline 回收。
+3. 消除「手动派发与本地队列双算」：两条入池路径语义一致。
+4. 让取消、吊销、租约回收形成闭环，不再靠人工清库。
+5. 保证从机自己的作品与音色不被 `batch` 资产交接覆盖。
+6. 为后续 scheduler / Bundle 留出清晰的扩展点。
+
+### 非目标（本轮不做）
+
+- 多主 / HA / 跨公网调度。
+- 完整 Bundle 内容寻址与差量传输（保留 `inventory=501`，只做安全边界）。
+- 推理层（批量后端、模型加载）的改造。
+- 协议大版本升级。所有改动保持 v2/v3 线格式兼容，只加字段、不加必填字段。
+
+## 3. 修复原则
+
+1. **先正确、后性能**：任何会让用户听到错误音频的问题优先于吞吐。
+2. **向后兼容**：旧任务、旧从机、旧账本记录仍要能读；新增字段必须有默认值。
+3. **单一语义**：同一件事只留一条写入路径，v2/v3 共用底层状态机。
+4. **可观测**：每个自动动作都要留下事件与原因，避免「界面显示完成但作品里没有」。
+5. **可回滚**：每一项改动独立成小提交；配置开关优先于代码回退。
+
+## 4. 问题清单与状态
+
+状态：`待修复` / `进行中` / `已完成` / `已验证` / `遗留`
+
+### P0：正确性与数据安全
+
+| 编号 | 问题 | 位置 | 影响 | 状态 |
+|---|---|---|---|---|
+| P0-1 | 失败任务无法重派，`plan` 命中 FAILED 直接 reused | `hub.py` plan/_take、`http_api/dispatch.py` | 一条坏文本锁死整段，只能删账本 | 已验证 |
+| P0-2 | 手动派发不暂停本地队列，本地与远端重复计算 | `http_api/dispatch.py` | 远端结果被 adopter 跳过，两台机器白烧 | 已实现，待补路由级用例 |
+| P0-3 | task/item 幂等键不含 fingerprint/overrides/take；spec 用 voice id | `hub.py` plan、`protocol.py` spec_digest | 改参数、换参考音频不重算；改标题产生重复任务 | 已验证 |
+| P0-4 | 从机只判 `run` 有无，不校验 id/epoch；hub 在 run 失效时另派新活 | `agent.py` _run_task_v3、`hub.py` poll | 从机算旧批、新批空转，上传全 409 | 已验证 |
+| P0-5 | 回填无 spec/代际校验；上传不验 WAV | `hub.py` upload、`adopter.py`、`agent.py` | 旧 take/旧音色/坏音频可能装进当前段 | 已验证 |
+| P0-6 | `batch` 资产 scope 包含 config.json 与 tasks.sqlite3 | `handoff/manifest.py`、`client.py` | 从机自己的音色与作品被主端覆盖 | 已验证（作品库 + 本机音色合并） |
+
+### P1：可用性与一致性
+
+| 编号 | 问题 | 位置 | 影响 | 状态 |
+|---|---|---|---|---|
+| P1-1 | deadline 无人执行；取消只撤 queued；无命令队列 | `hub.py` start/_expire/cancel_job | 卡死任务永久 RUNNING；取消后仍回填 | 已验证 |
+| P1-2 | 无 `peers_tried` / peer 冷却 / 失败归因 | `hub.py` _take/_assign/commit | 一台坏机器可连续吃掉 3 次尝试 | 已实现，待补冷却用例 |
+| P1-3 | 租约到期立即回池，`upload_grace` 未使用；从机无断点 | `hub.py` _expire、`agent.py` | 已生成未传的重算；从机重启整批重算 | 已实现，待真机验证 |
+| P1-4 | 无音频合法性校验 | `hub.py` upload | 坏 wav 进入 received，任务仍 DONE | 已验证 |
+| P1-5 | 进度覆盖、adopted/skipped 仅进程内计数、throughput 取插入序 | `hub.py` poll/_return/snapshot | 已收条数归零；跨会话数字对不上 | 已实现，现有回填用例通过 |
+| P1-6 | 上传在全局锁内写盘；`.part` 文件名不唯一 | `hub.py` upload/accept_result | 上传峰值阻塞所有 peer 心跳 | 已实现，待并发压测 |
+| P1-7 | 跨进程写为 last-writer-wins，`_expire` 盲写 | `store.py` save_task、`hub.py` _expire | 多进程时覆盖新租约/epoch | 已实现条件过期，待跨进程用例 |
+| P1-8 | `revoke` 无 HTTP 入口；enroll 可轮换 token；配对码持久化 | `hub.py` enroll/revoke、`server.py` | 无法从界面踢设备；持码者可顶替身份 | 部分完成：revoke 路由已补，配对码/TLS 仍遗留 |
+| P1-9 | 本地工人任一段失败即整单失败，不上传已成功的段 | `local_worker.py` _run_task | 一条坏文本白算 7 段 | 已实现，待补部分成功用例 |
+
+### P2：性能、维护与扩展
+
+| 编号 | 问题 | 位置 | 影响 | 状态 |
+|---|---|---|---|---|
+| P2-1 | 一 peer 一单；无容量/显存/长度配对/优先级/aging | `hub.py` _take | 强卡闲置、弱卡 OOM、padding 浪费 | 遗留 |
+| P2-2 | 7 天任务全量驻留；`order` 只增不减；inbox 无 GC；save_tasks 伪批量 | `hub.py`、`store.py` | 长期运行内存/IO/磁盘线性增长 | 部分完成：order/inbox 已裁剪，磁盘 prune 仍遗留 |
+| P2-3 | hub 1006 行、v2/v3 双写路径、无类型模型、死代码 | `hub.py` | 新人按文档误判，改一处要动两套 | 遗留 |
+| P2-4 | 缺崩溃/并发/坏音频/陈旧 spec/手动派发/deadline 用例 | `tests/` | 上述缺陷无法被 CI 拦住 | 部分完成：新增 7 条回归，崩溃/冷却/规模仍缺 |
+| P2-5 | `dispatch.protocol=2` 只拦 enroll，poll/run 仍走 v3 | `server.py` | 回滚开关名不副实 | 已验证 |
+
+## 5. 修复方案
+
+### P0-1 失败重派
+
+- `MasterHub.retry(task_ids)`：只允许 FAILED/CANCELLED；重置 `state=QUEUED`、`attempts=0`、清 slave/lease/run_state/partial/error，`epoch += 1`，保留 `received`（已交回的条目不重算）。
+- `plan(..., retry_failed=False)`：手动派发传 `True`，自动分流保持 `False`，避免自动路径反复重试内容错误的任务。
+- 新增 `POST /handoff/dispatch/retry`，body `{"task_ids": [...]}` 或 `{"job_id": "..."}`；传 `job_id` 时重派该作品所有 FAILED 任务。
+- 验收：失败任务的段可再次进入池子；重派后 epoch 增加；已收到的条目不重算。
+
+### P0-2 手动派发暂停
+
+- `dispatch_plan` 在 `m.lock` 内完成 `plan` + `store.pause_segments(job_id, idxs, True)`，与 `dispatch/auto.py` 同源。
+- 返回 `paused` 数量，便于诊断。
+- 验收：手动派发后本地队列不再取这些段；`clear` 后恢复。
+
+### P0-3 身份键统一
+
+- task seed 改为：`job | voice_id | fingerprint | overrides | take | start | texts`（去掉 title，标题只用于展示）。
+- item spec 使用 `fingerprint`（缺省回退 voice id），并把 `spec` 写入 item。
+- `run_view[items]` 带 `spec`；上传带 `X-Spec`，hub 比对后再落盘。
+- `plan` 前按 `(job, idx, spec)` 查重：已被其他活动任务覆盖的条目不再入池；同段不同 spec 时，旧的 QUEUED 任务标记 CANCELLED（RUNNING 任务 `epoch += 1` 后失效）。
+- 验收：改 speed/参考音频后再次派发会创建新任务；同一 spec 重复派发不产生重复任务；改标题不再产生新任务。
+
+### P0-4 run 身份校验
+
+- `Agent._run_task_v3` 校验返回 run 的 `id` 与 `epoch`；不一致视为 lost。
+- `MasterHub.poll`：带 `run` 但已不属于调用者时，不再顺手 `_take`，返回 `{"run": None, "lost": True}`；从机下一轮不带 run 再领新活。
+- 验收：断网/租约回收后，从机不会继续算旧批；新批不会被静默搁置。
+
+### P0-5 spec 与音频校验
+
+- `upload` 增加 `spec` 参数：条目有 spec 且请求头不一致 → `DISPATCH_STALE_SPEC`。
+- `upload` 落盘前用标准库 `wave` 校验：非 WAV、0 帧、无法读取 → `DISPATCH_BAD_AUDIO`，不写回执。
+- `ResultAdopter` 复核：item spec 与当前 segment 的 text + fingerprint + task.overrides 重算不一致 → skip（`stale-spec`）。
+- 新增错误码 `DISPATCH_STALE_SPEC`。
+- 验收：旧 take/旧音色结果被拒收；坏 wav 不进 received；作品不会被静默错配。
+
+### P0-6 资产 scope
+
+- `manifest._data_entries`：`tasks.sqlite3` 只在 `full` scope 带；`batch/recognition` 不再覆盖从机作品库。
+- `client.receive` 在接收前把本机 `config.json` 的 voices/model_templates 读进内存；新配置落盘后由 `merge_local_voices` 并回（不是只依赖 `.incoming` 路径），同 id 以主端为准，本机独有音色保留。
+- 验收：batch 交接后从机自己的作品仍在；本机独有音色条目仍在；full 仍可整机镜像。
+
+### P1-1 deadline 与取消
+
+- `_expire` 检查 `task["deadline"]`；超时 → `ORPHANED/ABANDONED` 后回池，并记事件。
+- `cancel_job` 对 RUNNING 任务：置 CANCELLED、清 slave、`epoch += 1`、租约清零并落盘；从机下一次 poll 得到 `lost`，本地取消。
+- 新增 `cancel_task(task_id)` 与 `POST /handoff/dispatch/cancel`。
+- 验收：卡死任务在 deadline 后回池；取消后不再回填。
+
+### P1-2 peer 冷却与失败归因
+
+- task 增加 `failure_by`（slave → 次数）与 `peers_tried`；同一 peer 对同一任务失败 2 次后不再派给它。
+- 失败写 `peer["failures"]`；连续 3 次失败 → `cooldown_until = now + 300`，`_take` 跳过；成功清零并记 `last_error`。
+- 判死条件：`attempts >= MAX_ATTEMPTS` 或 `len(peers_tried) >= MAX_ATTEMPTS`。
+- 验收：一台坏机器不会吃掉全部 3 次；冷却期任务只派给其他 peer。
+
+### P1-3 上传宽限与从机断点
+
+- `_expire`：租约到期且已有回执时，先进入 `ORPHANED`，保留 `upload_grace`；宽限内原从机可用同一 epoch 续传；宽限后才回池。
+- 全部条目已回执的任务直接关单（保持原行为）。
+- `Agent` 写 `dispatch/agent-state.json`（run/epoch/job）；重启后同 run 优先复用本地 job，按文本匹配已产出段，只补传缺的条目。
+- 验收：kill 从机后重启，不重算已上传段；断网 30 秒内回来可续传。
+
+### P1-4 音频校验
+
+与 P0-5 合并实现：hub 落盘前 `wave` 校验，adopter 保留二次校验。
+
+### P1-5 进度与统计口径
+
+- `done = min(total, len(received) + progress)`；`progress` 单独存 `progress` 字段。
+- `_return` 把 adopted/skipped 写回 task（`adopted_count`/`skipped_count`），`snapshot.returned` 汇总账本，不再只用进程内计数。
+- `throughput` 取 `updated` 最大的任务。
+- 验收：部分重派后已收条数不归零；重启后 adopted/skipped 仍可读。
+
+### P1-6 锁外 IO
+
+- `upload` 两阶段：锁内取 item/判重；锁外写唯一 `.part` + WAV 校验；锁内复核 epoch 后 rename + 写回执。
+- v2 `accept_result` 同样使用唯一临时名。
+- 验收：4 路并发上传时 poll 延迟不随文件大小线性上升；`.part` 不再互相覆盖。
+
+### P1-7 条件过期
+
+- `DispatchStore.expire_task(ident, now, mutate)`：`BEGIN IMMEDIATE` 内复核 `state == running` 且 `lease_until < now` 才写入；否则返回 None。
+- `_expire` 使用它；失败则从账本重载。
+- 验收：两个进程同时过期同一任务，只有一个写入生效；后写者看到新租约后不动。
+
+### P1-8 身份与吊销
+
+- 新增 `POST /handoff/peers/{slave}/revoke`。
+- `enroll` 在已有 token 且请求 token 不匹配时记一条警告事件（保留轮换行为，避免丢 token 的从机无法自助恢复），文档明确「配对码是长期入场券」。
+- 后续可加 IP 白名单/TLS；本轮不做。
+
+### P1-9 本地工人部分成功
+
+- `_run_task` 逐段上传成功的音频；只要有失败段，先交回好的段，再 `report(FAILED)`，让主端保留回执并重派缺项。
+- 验收：2 段坏 1 段时，好的 1 段已装回。
+
+### P2-5 回滚开关
+
+- `_dispatch_v3` 入口检查 `hub.protocol >= 3`，否则回 `DISPATCH_VERSION`。
+- `Agent._loop_v3` 收到 `DISPATCH_VERSION` 时把 `self.protocol` 置 2 并返回外层，走 v2。
+- 验收：`dispatch.protocol=2` 后，已登记从机下一次 poll 被拒并自动切回 v2。
+
+## 6. 验收与测试
+
+每项修复至少补一条回归用例。当前已自动化覆盖：
+
+- `tests/test_dispatch_fixes.py`：身份键（指纹/标题）、失败重派且不重算已收回执、旧 run 不串新批、陈旧 spec、坏音频、deadline 回收、取消运行中任务。
+- `tests/test_handoff.py`：batch 不带 `tasks.sqlite3`（full 才带）、batch 接收保留从机本机音色与模板。
+- `tests/test_dispatch.py` / `test_dispatch_v3.py` / `test_dispatch_store.py` / `test_local_worker.py`：主路径、账本、本机工人、v2/v3 协议回退。
+- `tests/test_selftest.py`：50 条池子回环；夹具已改为真实 WAV，确保音频校验不会误杀。
+- 尚未自动化：HTTP 手动派发暂停、peer 冷却、上传宽限续传、从机崩溃续跑、跨进程 CAS、并发上传压测。
+
+基线命令（PowerShell）：
+
+```powershell
+cd E:\code\集成文本生语音程序
+.venv\Scripts\python.exe -m pytest tests/test_dispatch.py tests/test_dispatch_v3.py tests/test_dispatch_store.py tests/test_dispatch_auto.py tests/test_dispatch_return.py tests/test_dispatch_link.py tests/test_dispatch_fixes.py tests/test_local_worker.py tests/test_handoff.py -q
+```
+
+本轮实测：合并运行 dispatch/handoff/自测/边界/服务/UI 共 19 个测试文件，`218 passed`（1 条依赖库弃用警告）。其中 dispatch/handoff 核心组 148 条，`test_handoff.py + test_dispatch_fixes.py` 52 条。
+
+## 7. 进度记录
+
+| 日期 | 内容 | 结果 |
+|---|---|---|
+| 2026-11-28 | 建立方案，完成代码走读与基线测试 | 59 passed |
+| 2026-11-28 | P0-1 ~ P0-6 全部落地 | 核心组全绿；新增 6 条 dispatch 回归 |
+| 2026-11-28 | P1-1 ~ P1-9 主要路径落地 | deadline/取消/spec/音频/回填/本机工人/配置合并均有实现 |
+| 2026-11-28 | 修复被新 WAV 校验暴露的测试夹具 | `test_selftest.py` 改真实 WAV；边界/服务/UI 组 44 passed |
+| 2026-11-28 | 汇总回归（dispatch/handoff/自测/边界/服务/UI） | 218 passed, 1 warning |
+| 2026-11-28 | P2-2/P2-4/P2-5 | order/inbox 已裁剪、回归已补、v2 回滚已验证；其余遗留 |
+
+## 8. 风险与回滚
+
+- 身份键升级会让升级前已入池的旧任务与新任务并存一次；升级前建议先「清空任务池」。
+- `batch` 不再带 `tasks.sqlite3` 后，靠资产交接迁移作品的用户需要改用 `full`；文档与界面文案要同步。
+- 所有改动均可通过 `dispatch.database.enabled=false` 退回纯内存，或通过 `dispatch.protocol=2` 退回 v2 通道。
+
+## 9. 遗留与下一轮
+
+- P2-1 调度策略（容量/长度配对/优先级/aging）未做；当前仍是任务级 FIFO、一 peer 一单。
+- P2-3 `hub.py` 拆分与类型模型未做；v2/v3 写入路径仍共用一份状态机。
+- P1-2 peer 冷却、P1-6 并发上传、P1-7 跨进程 CAS 只有实现，缺针对性用例/压测。
+- P1-8 配对码持久化、速率限制、`0.0.0.0`/HTTP 明文边界未收紧；只补了 revoke 入口与轮换警告。
+- 崩溃续跑只在本机工人/从机 Agent 主路径验证到单元级，未做真机 kill -9 恢复演练。
+- 工作区尚未提交 git；上述修改需作为一个独立提交（建议先跑完整 `pytest tests/ -q`）。

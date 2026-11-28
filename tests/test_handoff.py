@@ -200,10 +200,14 @@ def test_full_scope_brings_everything_but_still_skips_cache(master):
     assert "runtime/qwen-batch/pip-cache/cache.whl" not in rels
 
 
-def test_database_travels_only_as_a_consistent_snapshot(master):
+def test_database_travels_only_in_the_full_mirror(master):
     snapshot = handoff_server.snapshot_database(master["data"])
     try:
-        entries = handoff_manifest.build(master["data"], "batch", master["install"],
+        batch = handoff_manifest.build(master["data"], "batch", master["install"],
+                                       snapshot=snapshot, version="", cache_only=True)["entries"]
+        assert not any(entry["rel"] == "tasks.sqlite3" for entry in batch), \
+            "batch 交接不能覆盖从机自己的作品库"
+        entries = handoff_manifest.build(master["data"], "full", master["install"],
                                          snapshot=snapshot, version="", cache_only=True)["entries"]
         database = next(entry for entry in entries if entry["rel"] == "tasks.sqlite3")
         assert Path(database["source"]) == snapshot
@@ -263,12 +267,17 @@ def test_bootstrap_zip_carries_launcher_and_readme(running):
 
 # -- 接收与修复 -----------------------------------------------------------
 
-def test_receive_relocates_venv_config_and_database(running, master, tmp_path):
-    _state, status = running
-    target_data, target_install = tmp_path / "slave" / "data", tmp_path / "slave" / "install"
-    base = f"http://127.0.0.1:{status['port']}/{status['code']}"
-
-    result = handoff_client.receive(base, target_data, target_install)
+def test_receive_relocates_venv_config_and_database(master, tmp_path):
+    # 作品库只在 full 镜像里旅行；batch 交接不能碰从机自己的库。
+    state = handoff_server.HandoffState(master["data"], master["install"], "0.7.81")
+    state.start("full")
+    status = until_ready(state)
+    try:
+        target_data, target_install = tmp_path / "slave" / "data", tmp_path / "slave" / "install"
+        base = f"http://127.0.0.1:{status['port']}/{status['code']}"
+        result = handoff_client.receive(base, target_data, target_install)
+    finally:
+        state.stop()
     assert result["downloaded"] > 0
     assert (target_install / "声笺.exe").is_file()
     assert (target_data / "models" / "qwen-batch" / "1.7B" / "rev-a" / "model.safetensors").is_file()
@@ -285,6 +294,25 @@ def test_receive_relocates_venv_config_and_database(running, master, tmp_path):
         stored = json.loads(db.execute("SELECT voice FROM jobs").fetchone()[0])
         cached = db.execute("SELECT path FROM cache").fetchone()[0]
     assert "slave" in stored["reference_audio"] and "slave" in cached
+
+
+def test_batch_receive_keeps_the_slaves_own_voice_presets(running, tmp_path):
+    """batch 交接只补主端的音色，不把从机自己做的预设清空。"""
+    _state, status = running
+    target_data, target_install = tmp_path / "slave" / "data", tmp_path / "slave" / "install"
+    target_data.mkdir(parents=True)
+    (target_data / "config.json").write_text(json.dumps({
+        "voices": [{"id": "local-only", "name": "本机音色"}],
+        "model_templates": [{"id": "tpl-local", "name": "本机模板"}],
+    }, ensure_ascii=False), encoding="utf-8")
+    base = f"http://127.0.0.1:{status['port']}/{status['code']}"
+    handoff_client.receive(base, target_data, target_install)
+
+    config = json.loads((target_data / "config.json").read_text(encoding="utf-8"))
+    ids = {voice.get("id") for voice in config["voices"]}
+    assert {"voice-1", "local-only"} <= ids
+    templates = {item.get("id") for item in config.get("model_templates") or []}
+    assert "tpl-local" in templates
 
 
 def test_receive_points_batch_only_presets_at_local_weights(running, tmp_path):

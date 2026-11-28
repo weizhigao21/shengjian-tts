@@ -27,6 +27,7 @@ from pathlib import Path
 
 from ..config import file_digest
 from ..runner import validate_wave
+from . import protocol as p
 
 
 class ResultAdopter:
@@ -48,14 +49,16 @@ class ResultAdopter:
             # 自测的任务不挂在任何作品上，收进 inbox 就算完成。
             return self._skip("这个任务不挂在作品上")
         try:
-            return self._adopt(job_id, index, Path(path))
+            return self._adopt(task, job_id, index, Path(path))
         except Exception as exc:              # noqa: BLE001 - 回填失败不能丢掉已收到的音频
             return self._skip(f"{exc.__class__.__name__}: {exc}")
 
     # -- 实际动作 ----------------------------------------------------------
-    def _adopt(self, job_id: str, index: int, source: Path) -> dict:
+    def _adopt(self, task: dict, job_id: str, index: int, source: Path) -> dict:
         if not source.is_file():
             return self._skip("回传的文件不在磁盘上")
+        if str(task.get("state") or "") == p.CANCELLED:
+            return self._skip("这一批已经被取消")
         store = self.manager.store
         job = store.get(job_id)
         if job is None:
@@ -71,6 +74,15 @@ class ResultAdopter:
         text = str(segment.get("text") or "")
         if not text.strip():
             return self._skip("这一段没有文本")
+        item = next((entry for entry in (task.get("items") or [])
+                     if int(entry.get("idx", -1)) == index), None)
+        stored = str((item or {}).get("spec") or "")
+        if stored:
+            current = p.spec_digest(
+                text, str(task.get("fingerprint") or task.get("voice") or ""),
+                task.get("overrides"), take=int(task.get("take") or 0))
+            if current != stored:
+                return self._skip("这一段已经按新的文本/音色/参数重新生成过，旧结果作废")
 
         fingerprint = str(segment.get("fingerprint") or job.get("fingerprint") or "")
         transient = segment.get("audio_storage") == "temporary"

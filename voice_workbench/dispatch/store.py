@@ -35,10 +35,12 @@ KEEP_DAYS = 7.0
 
 # 老版本写下的 payload 缺这些键。读的时候补齐，而不是让 hub 到处写 `.get(...)`。
 DEFAULTS = {
-    "job": "", "overrides": None, "state": "queued", "slave": "", "slave_name": "",
-    "attempts": 0, "lease_until": 0.0, "done": 0, "total": 0, "error": "",
+    "job": "", "overrides": None, "fingerprint": "", "take": 0,
+    "state": "queued", "slave": "", "slave_name": "",
+    "attempts": 0, "lease_until": 0.0, "done": 0, "progress": 0, "total": 0, "error": "",
     "epoch": 0, "received": {}, "started_at": 0.0, "deadline": 0.0,
     "run_state": "", "partial": False, "orphaned_at": 0.0,
+    "peers_tried": [], "failure_by": {}, "adopted_count": 0, "skipped_count": 0,
     "created": 0.0, "updated": 0.0,
 }
 
@@ -158,11 +160,14 @@ class DispatchStore:
                 self.db = None
 
     # -- 任务 --------------------------------------------------------------
-    def save_task(self, task):
+    def save_task(self, task, expect_rev=None):
         """写一条，返回它在账本里的修订号；没写成返回 0。
 
         修订号是全局递增的：别的进程拿「比我上次看到的修订号更大」来对账，
         一次查询就能把自己不在场时发生的改动全部找回来。
+
+        `expect_rev` 给跨进程写用：账本里的当前修订号不是预期的那个，说明
+        另一进程已经改过这一行，本次写放弃而不是把对方的新租约/epoch 盖掉。
         """
         if self.db is None or not isinstance(task, dict) or not task.get("id"):
             return 0
@@ -176,6 +181,12 @@ class DispatchStore:
                 return 0
             try:
                 self.db.execute("BEGIN IMMEDIATE")
+                if expect_rev is not None:
+                    row = self.db.execute("SELECT rev FROM tasks WHERE id=?",
+                                          (str(task["id"]),)).fetchone()
+                    if row is not None and int(row[0]) != int(expect_rev):
+                        self.db.execute("ROLLBACK")
+                        return 0
                 rev = self._write(task, payload, updated)
                 self.db.execute("COMMIT")
                 return rev
@@ -202,9 +213,28 @@ class DispatchStore:
             pass
 
     def save_tasks(self, tasks):
-        """一次入池几十条时用批量版：50 个事务在机械盘上要几十毫秒。"""
-        for task in tasks or []:
-            self.save_task(task)
+        """一次入池几十条时用批量版：一个事务写完，而不是几十个事务。"""
+        pending = [task for task in (tasks or [])
+                   if isinstance(task, dict) and task.get("id")]
+        if not pending or self.db is None:
+            return []
+        revisions = []
+        with self.lock:
+            if self.db is None:
+                return []
+            try:
+                self.db.execute("BEGIN IMMEDIATE")
+                for task in pending:
+                    payload = json.dumps(task, ensure_ascii=False, default=str)
+                    stamp = task.get("updated")
+                    updated = float(stamp) if stamp is not None else float(self.clock())
+                    revisions.append(self._write(task, payload, updated))
+                self.db.execute("COMMIT")
+                return revisions
+            except sqlite3.Error as exc:
+                self._rollback()
+                self.error = f"{exc.__class__.__name__}: {exc}"
+                return []
 
     def load_tasks(self):
         if self.db is None:
@@ -296,6 +326,42 @@ class DispatchStore:
                     self.db.execute("ROLLBACK")
                     return None
                 assign(task)
+                stamp = task.get("updated")
+                updated = float(stamp) if stamp is not None else float(self.clock())
+                written = self._write(task, json.dumps(task, ensure_ascii=False, default=str), updated)
+                self.db.execute("COMMIT")
+                return task, written
+            except sqlite3.Error as exc:
+                self._rollback()
+                self.error = f"{exc.__class__.__name__}: {exc}"
+                return None
+
+    def expire_task(self, ident, now, mutate):
+        """条件回收：只有账本里仍然「在跑且确实过期」才允许写入。
+
+        返回 `(任务, 修订号)`；不再是 running、或租约/截止时间又被别人续过，
+        返回 None。这是跨进程下 `_expire` 不再覆盖新租约的唯一办法。
+        """
+        ident = str(ident)
+        if self.db is None:
+            return None
+        with self.lock:
+            if self.db is None:
+                return None
+            try:
+                self.db.execute("BEGIN IMMEDIATE")
+                row = self.db.execute("SELECT payload FROM tasks WHERE id=?", (ident,)).fetchone()
+                task = _decode(row["payload"]) if row else None
+                if task is None or task.get("state") != "running":
+                    self.db.execute("ROLLBACK")
+                    return None
+                lease = float(task.get("lease_until") or 0)
+                deadline = float(task.get("deadline") or 0)
+                due = (lease and lease < now) or (deadline and deadline < now)
+                if not due:
+                    self.db.execute("ROLLBACK")
+                    return None
+                mutate(task)
                 stamp = task.get("updated")
                 updated = float(stamp) if stamp is not None else float(self.clock())
                 written = self._write(task, json.dumps(task, ensure_ascii=False, default=str), updated)
@@ -427,12 +493,21 @@ def _normalize(task: dict) -> dict:
             continue
         cleaned.append({"id": str(item.get("id") or ""),
                         "idx": int(item.get("idx") or 0),
-                        "text": str(item.get("text") or "")})
+                        "text": str(item.get("text") or ""),
+                        "spec": str(item.get("spec") or "")})
     value["items"] = cleaned
     value["total"] = int(value.get("total") or len(cleaned))
     value["attempts"] = int(value.get("attempts") or 0)
     value["epoch"] = int(value.get("epoch") or 0)
     value["done"] = int(value.get("done") or 0)
+    value["progress"] = int(value.get("progress") or 0)
+    value["take"] = int(value.get("take") or 0)
+    value["adopted_count"] = int(value.get("adopted_count") or 0)
+    value["skipped_count"] = int(value.get("skipped_count") or 0)
+    if not isinstance(value.get("peers_tried"), list):
+        value["peers_tried"] = []
+    if not isinstance(value.get("failure_by"), dict):
+        value["failure_by"] = {}
     return value
 
 

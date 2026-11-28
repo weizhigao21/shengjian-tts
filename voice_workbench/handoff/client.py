@@ -535,6 +535,38 @@ def rewrite_venvs(data_dir: Path, source: str):
     return changed
 
 
+def _merge_voice_shelves(new: dict, old: dict) -> bool:
+    """Keep voices that only exist on this machine.
+
+    A batch handover ships the master's config.json; replacing the slave's file
+    would erase every preset the slave made locally. Same-id entries still take
+    the master's version (that is what makes a handed-over voice playable here).
+    """
+    changed = False
+    for key in ("voices", "model_templates"):
+        incoming = new.get(key)
+        local = old.get(key)
+        if not isinstance(incoming, list):
+            if isinstance(local, list):
+                new[key] = local
+                changed = True
+            continue
+        known = {str(item.get("id") or "") for item in incoming if isinstance(item, dict)}
+        extra = [item for item in (local or [])
+                 if isinstance(item, dict) and str(item.get("id") or "") not in known]
+        if extra:
+            new[key] = incoming + extra
+            changed = True
+    deleted = old.get("deleted_voices")
+    if isinstance(deleted, dict):
+        merged = dict(deleted)
+        merged.update(new.get("deleted_voices") or {})
+        if merged != (new.get("deleted_voices") or {}):
+            new["deleted_voices"] = merged
+            changed = True
+    return changed
+
+
 def rewrite_config(data_dir: Path, source: str):
     from ..config import atomic_json
     from ..data_paths import _rebase_config
@@ -547,8 +579,16 @@ def rewrite_config(data_dir: Path, source: str):
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
+    old_path = data_dir / "config.json"
+    old = {}
+    if path != old_path and old_path.is_file():
+        try:
+            old = json.loads(old_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            old = {}
+    merged = _merge_voice_shelves(value, old)
     updated = _rebase_config(value, Path(source), data_dir)
-    if updated != value:
+    if updated != value or merged:
         atomic_json(path, updated)
         return True
     return False
@@ -676,6 +716,25 @@ def rewrite_database(data_dir: Path, source: str):
     return rows
 
 
+def merge_local_voices(data_dir, old: dict) -> bool:
+    """把接收前本机的音色/模板并回新配置；同 id 以新（主端）为准。"""
+    if not old:
+        return False
+    from ..config import atomic_json
+
+    path = _live(Path(data_dir) / "config.json")
+    if not path.is_file():
+        return False
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not _merge_voice_shelves(value, old):
+        return False
+    atomic_json(path, value)
+    return True
+
+
 def relocate(data_dir, source: str):
     """Run all rewrites and report what changed."""
     data_dir = Path(data_dir)
@@ -692,6 +751,12 @@ def receive(base, data_dir, install_dir, log=None, progress=None, resume=True,
             workers=DEFAULT_WORKERS):
     receiver = Receiver(base, data_dir, install_dir, log, progress, overall, cancelled, workers)
     manifest = fetch_manifest(base)
+    # 接收会覆盖 config.json；先留一份本机的音色/模板，等新文件落盘后并回去。
+    local_config = {}
+    try:
+        local_config = json.loads((Path(data_dir) / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        local_config = {}
     # 先把「核对本机已有文件」这一步单独报出去：它要读一遍全部字节，却不产生
     # 任何接收进度。混在 transferring 里会让人以为传输卡在第一秒。
     if on_phase is not None:
@@ -701,6 +766,8 @@ def receive(base, data_dir, install_dir, log=None, progress=None, resume=True,
                           and on_phase(TRANSFERRING))
     if on_phase is not None:
         on_phase(VERIFYING)
+    if rewrite:
+        merge_local_voices(data_dir, local_config)
     # 同一台电脑收自己时路径本来就是对的，改写只会把本机配置改坏。
     result["relocated"] = (relocate(data_dir, manifest.get("data_dir", "")) if rewrite else
                            {"venv": [], "config": False, "batch_only": False, "database_rows": 0})

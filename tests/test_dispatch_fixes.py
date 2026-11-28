@@ -1,0 +1,114 @@
+"""回归：这次主从优化的几个关键边界。
+
+这些用例只碰 MasterHub 纯标准库部分：不是替代端到端真机验证，而是保证
+「失败可重派、旧 run 不串批、旧 spec/坏音频不落账、deadline 会回收」不再
+被后续改动悄悄退回去。
+"""
+from __future__ import annotations
+
+import hashlib
+
+import pytest
+
+from voice_workbench.dispatch import protocol as p
+from voice_workbench.dispatch.hub import MasterHub
+from test_dispatch import Clock, wav_bytes
+
+
+def _plan(hub, texts, **kwargs):
+    kwargs.setdefault("chunk", 1)
+    return hub.plan("作品", "voice-1", None, texts,
+                    job="job-fix", fingerprint="fp-1", **kwargs)
+
+
+def test_plan_identity_uses_fingerprint_and_overrides_but_not_title(tmp_path):
+    hub = MasterHub(tmp_path)
+    first = _plan(hub, [{"idx": 1, "text": "一"}])["created"]
+    assert len(first) == 1
+
+    # 同一份内容、只改标题：不算新任务。
+    again = hub.plan("另一个标题", "voice-1", None, [{"idx": 1, "text": "一"}],
+                     chunk=1, job="job-fix", fingerprint="fp-1")
+    assert again["created"] == [] and again["reused"] == 1
+
+    # 参考音频指纹变了：旧任务作废，必须新建。
+    changed = hub.plan("作品", "voice-1", None, [{"idx": 1, "text": "一"}],
+                       chunk=1, job="job-fix", fingerprint="fp-2")
+    assert len(changed["created"]) == 1
+    assert hub.tasks[first[0]]["state"] == p.CANCELLED
+
+
+def test_failed_task_can_be_retried_without_recomputing_receipts(tmp_path):
+    hub = MasterHub(tmp_path)
+    ident = _plan(hub, [{"idx": 1, "text": "一"}, {"idx": 2, "text": "二"}],
+                  chunk=2)["created"][0]
+    task = hub.poll("slave-a", "STUDIO")
+    run = task["run"]
+    hub.start("slave-a", run["id"], run["epoch"])
+    data = wav_bytes(b"one")
+    hub.upload("slave-a", run["id"], run["items"][0]["id"], run["epoch"], data,
+               hashlib.sha256(data).hexdigest(), spec=run["items"][0]["spec"])
+    # 连续失败到判死（单 peer 第二次就会触发「没有其他机器能接」）。
+    hub.commit("slave-a", run["id"], run["epoch"], [], "failed", "模型失败")
+    second = hub.poll("slave-a", "STUDIO")["run"]
+    hub.commit("slave-a", second["id"], second["epoch"], [], "failed", "模型失败")
+    assert hub.poll("slave-a", "STUDIO")["run"] is None       # 单 peer 吃满次数，判死
+    assert hub.retry([ident]) == 1
+    retried = hub.poll("slave-b", "LAPTOP")
+    assert retried is not None
+    # 已交回的第 1 条不再下发，只重算缺的第 2 条。
+    assert len(retried["run"]["items"]) == 1
+    assert retried["run"]["items"][0]["idx"] == 2
+    assert retried["run"]["epoch"] > run["epoch"]
+
+
+def test_poll_with_a_lost_run_does_not_snatch_a_new_one(tmp_path):
+    hub = MasterHub(tmp_path)
+    _plan(hub, [{"idx": 1, "text": "一"}, {"idx": 2, "text": "二"}])
+    first = hub.poll("slave-a", "STUDIO")["run"]
+    hub.start("slave-a", first["id"], first["epoch"])
+    hub.cancel_task(first["id"])
+    answer = hub.poll("slave-a", "STUDIO", run=first["id"], epoch=first["epoch"])
+    assert answer["run"] is None and answer.get("lost") is True
+    assert any(task["state"] == p.QUEUED for task in hub.tasks.values())
+
+
+def test_stale_spec_and_bad_audio_are_refused(tmp_path):
+    hub = MasterHub(tmp_path)
+    _plan(hub, [{"idx": 1, "text": "一"}])
+    run = hub.poll("slave-a", "STUDIO")["run"]
+    hub.start("slave-a", run["id"], run["epoch"])
+    item = run["items"][0]
+    data = wav_bytes(b"ok")
+    digest = hashlib.sha256(data).hexdigest()
+    with pytest.raises(ValueError, match="DISPATCH_STALE_SPEC"):
+        hub.upload("slave-a", run["id"], item["id"], run["epoch"], data, digest, spec="old")
+    bad = b"not a wav"
+    with pytest.raises(ValueError, match="DISPATCH_BAD_AUDIO"):
+        hub.upload("slave-a", run["id"], item["id"], run["epoch"], bad,
+                   hashlib.sha256(bad).hexdigest(), spec=item["spec"])
+    answer = hub.upload("slave-a", run["id"], item["id"], run["epoch"], data, digest,
+                        spec=item["spec"])
+    assert answer["ok"] is True and answer["adopted"] is False
+
+
+def test_deadline_returns_a_stuck_run_to_the_pool(tmp_path):
+    clock = Clock()
+    hub = MasterHub(tmp_path, clock=clock, settings={"deadline": 10})
+    _plan(hub, [{"idx": 1, "text": "一"}])
+    run = hub.poll("slave-a", "STUDIO")["run"]
+    hub.start("slave-a", run["id"], run["epoch"])
+    clock.advance(20)
+    hub.snapshot()          # snapshot 会触发 _expire
+    assert hub.tasks[run["id"]]["state"] == p.QUEUED
+    assert hub.poll("slave-b", "LAPTOP") is not None
+
+
+def test_cancel_job_takes_a_running_task_away(tmp_path):
+    hub = MasterHub(tmp_path)
+    ident = _plan(hub, [{"idx": 1, "text": "一"}])["created"][0]
+    run = hub.poll("slave-a", "STUDIO")["run"]
+    hub.start("slave-a", run["id"], run["epoch"])
+    assert hub.cancel_job("job-fix") == 1
+    assert hub.tasks[ident]["state"] == p.CANCELLED
+    assert hub.poll("slave-a", "STUDIO", run=run["id"], epoch=run["epoch"])["lost"] is True

@@ -78,6 +78,7 @@ class Agent:
         self._base = ""
         self._code = ""
         self._name = ""
+        self._resume_checked = False
 
     # -- 生命周期 ----------------------------------------------------------
     def start(self, host: str, port: int, code: str, name: str = ""):
@@ -99,6 +100,7 @@ class Agent:
             self.run = ""
             self.epoch = 0
             self.token = self._load_identity()
+            self._resume_checked = False
             self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="dispatch-agent", daemon=True)
         self._thread.start()
@@ -389,6 +391,8 @@ class Agent:
         backoff = 1.0
         while not self._stop.is_set():
             try:
+                if not self._resume_checked:
+                    self._resume_checked = self._resume_once()
                 answer = self._poll()
                 backoff = 1.0
                 run = answer.get("run")
@@ -415,6 +419,13 @@ class Agent:
                 if code in ("DISPATCH_BAD_CODE", "DISPATCH_REVOKED"):
                     self._fail(message or "主电脑没有接受这台电脑", code)
                     self._sleep(5.0)
+                elif code == "DISPATCH_VERSION":
+                    # 主电脑把 dispatch.protocol 调回 2 了。不要在 v3 上反复
+                    # 撞 409，退回外层重新走 v2。
+                    with self.lock:
+                        self.protocol = p.LEGACY_PROTOCOL
+                    self._note("主电脑已切回旧版协议，下一轮按 v2 继续", "warn")
+                    return
                 else:
                     self._fail(message or f"HTTP {exc.code}", code)
                     self._sleep(backoff)
@@ -467,10 +478,14 @@ class Agent:
         self._post(f"/dispatch/run/{run['id']}/start", {"epoch": int(run["epoch"])})
 
     def _upload(self, run: dict, item: dict, data: bytes):
+        headers = {p.EPOCH_HEADER: str(int(run["epoch"])),
+                   p.DIGEST_HEADER: hashlib.sha256(data).hexdigest()}
+        spec = str(item.get("spec") or "")
+        if spec:
+            headers[p.SPEC_HEADER] = spec
         return self._post(
             f"/dispatch/run/{run['id']}/item/{urllib.parse.quote(str(item['id']), safe='')}",
-            data, headers={p.EPOCH_HEADER: str(int(run["epoch"])),
-                           p.DIGEST_HEADER: hashlib.sha256(data).hexdigest()})
+            data, headers=headers)
 
     def _commit(self, run: dict, items, outcome: str = "ok", error: str = ""):
         """`items` 可以是 id 字符串，也可以是带 `seconds`/`backend` 的字典。
@@ -492,7 +507,7 @@ class Agent:
             # 放弃这件事本身不该再抛错：租约到期后主端自己会收回去。
             pass
 
-    def _run_task_v3(self, run: dict):
+    def _run_task_v3(self, run: dict, resume_job: str = ""):
         items = run.get("items") or []
         texts = [item["text"] for item in items]
         run_id, epoch = str(run["id"]), int(run["epoch"])
@@ -505,17 +520,29 @@ class Agent:
             self.hint = ""
             self.state = p.AGENT_RUNNING
         self._note(f"领到任务 {run_id}：{len(items)} 段（第 {epoch} 批）")
-        try:
-            self._start(run)
-            job = self.runtime.submit(run.get("title") or "", run.get("voice"),
-                                      run.get("overrides"), texts)
-        except Exception as exc:      # noqa: BLE001 - 任何提交失败都要回报，不能静默
-            message = self._submit_error(exc, run.get("voice"))
-            self._abort(run, message)
-            self._finish(message)
-            return
-        last = 0.0
+        job = ""
         progress: dict = {}
+        if resume_job:
+            try:
+                progress = self.runtime.progress(resume_job) or {}
+            except Exception:              # noqa: BLE001 - 本地任务没了就重算
+                progress = {}
+            if progress and (progress.get("status") not in TERMINAL
+                             or progress.get("segments")):
+                job = resume_job
+                self._note(f"从上次中断处继续任务 {run_id}（本地任务 {resume_job}）", "warn")
+        if not job:
+            try:
+                self._start(run)
+                job = self.runtime.submit(run.get("title") or "", run.get("voice"),
+                                          run.get("overrides"), texts)
+            except Exception as exc:      # noqa: BLE001 - 任何提交失败都要回报，不能静默
+                message = self._submit_error(exc, run.get("voice"))
+                self._abort(run, message)
+                self._finish(message)
+                return
+        self._write_state(run, job, items)
+        last = 0.0
         lost = False
         while not self._stop.is_set():
             progress = self.runtime.progress(job) or {}
@@ -525,8 +552,12 @@ class Agent:
                 last = self.clock()
                 answer = self._poll(run=run_id, epoch=epoch, progress=self.done,
                                     phase=str(progress.get("phase") or ""))
-                if not answer.get("run"):
-                    # 主端已经收回这一批（超时被重派，或被吊销）。继续算只是白烧显存。
+                fresh = answer.get("run") or {}
+                # 不只看「有没有 run」：主端可能顺手把下一批塞回来。旧批还在
+                # 算，拿新批只会两边都以为自己在干活。
+                if (answer.get("lost") or not fresh
+                        or str(fresh.get("id") or "") != run_id
+                        or int(fresh.get("epoch") or 0) != epoch):
                     lost = True
                     break
             if progress.get("status") in TERMINAL:
@@ -611,6 +642,7 @@ class Agent:
             if outcome == "ok":
                 self.finished += 1
                 self.error = ""
+        self._clear_state()
         if outcome == "ok":
             self._note(f"任务 {run_id} 已交回主电脑")
         else:
@@ -635,7 +667,8 @@ class Agent:
                 answer = self._upload(run, item, data)
             except urllib.error.HTTPError as exc:
                 code, message = self._problem(exc)
-                if code in ("DISPATCH_STALE_EPOCH", "DISPATCH_NOT_OWNER", "DISPATCH_UNKNOWN_RUN"):
+                if code in ("DISPATCH_STALE_EPOCH", "DISPATCH_NOT_OWNER", "DISPATCH_UNKNOWN_RUN",
+                            "DISPATCH_STALE_SPEC"):
                     self._note(f"第 {item['idx']} 段已经不属于这一批：{message or code}", "warn")
                     return False
                 if code in ("DISPATCH_TOO_LARGE", "DISPATCH_BAD_AUDIO"):
@@ -672,6 +705,7 @@ class Agent:
             self.done = 0
             self.state = p.WAITING
             self.error = str(message)
+        self._clear_state()
         self._note(str(message), "warn")
 
     # -- 共用 --------------------------------------------------------------
@@ -755,6 +789,77 @@ class Agent:
                             encoding="utf-8")
         except OSError:
             pass
+
+    # -- 断点 --------------------------------------------------------------
+    def _state_path(self) -> Path | None:
+        root = getattr(getattr(self.runtime, "manager", None), "root", None)
+        if not root:
+            return None
+        return Path(root) / "dispatch" / "agent-state.json"
+
+    def _write_state(self, run: dict, job: str, items):
+        path = self._state_path()
+        if path is None or not job:
+            return
+        payload = {"master": self.master, "run": str(run.get("id") or ""),
+                   "epoch": int(run.get("epoch") or 0), "job": str(job),
+                   "title": run.get("title") or "", "voice": run.get("voice") or "",
+                   "overrides": run.get("overrides"), "items": list(items or []),
+                   "done": int(self.done or 0), "at": time.time()}
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _load_state(self) -> dict:
+        path = self._state_path()
+        if path is None:
+            return {}
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if str(value.get("master") or "") != self.master:
+            return {}
+        return value if value.get("run") and value.get("job") else {}
+
+    def _clear_state(self):
+        path = self._state_path()
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _resume_once(self) -> bool:
+        """启动后先问主端「上一批还算不算我的」，再决定续算还是停掉本地任务。"""
+        state = self._load_state()
+        if not state:
+            return True
+        answer = self._poll(run=str(state["run"]), epoch=int(state["epoch"]),
+                            progress=int(state.get("done") or 0))
+        fresh = answer.get("run") or {}
+        if (answer.get("lost") or not fresh
+                or str(fresh.get("id") or "") != str(state["run"])
+                or int(fresh.get("epoch") or 0) != int(state["epoch"])):
+            self._cancel_local(str(state.get("job") or ""))
+            self._clear_state()
+            self._note("上次没交完的任务已经被主电脑收回了，本地已停止生成", "warn")
+            return True
+        self._note(f"接着上次的批次 {state['run']} 继续交回", "warn")
+        full = dict(fresh)
+        local = {}
+        try:
+            local = self.runtime.progress(str(state.get("job") or "")) or {}
+        except Exception:                  # noqa: BLE001 - 本地任务没了就只交缺的
+            local = {}
+        # 本地结果还在时用开始时的完整条目表对位置；本地任务已经没了，就只
+        # 提交主端还没收到的条目，别把已经交过的段再算一遍。
+        if local and state.get("items"):
+            full["items"] = state["items"]
+        self._run_task_v3(full, resume_job=str(state.get("job") or ""))
+        return True
 
     # -- HTTP --------------------------------------------------------------
     def _slave_id(self) -> str:

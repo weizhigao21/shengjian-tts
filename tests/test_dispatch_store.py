@@ -12,6 +12,7 @@ from pathlib import Path
 from voice_workbench.dispatch import protocol as p
 from voice_workbench.dispatch.hub import MasterHub
 from voice_workbench.dispatch.store import DispatchStore, DB_NAME
+from test_dispatch import wav_bytes
 
 
 def plan(hub, texts=("一", "二"), chunk=1, job="job-1", title="作品"):
@@ -67,7 +68,7 @@ def test_receipts_survive_so_a_batch_can_finish_after_restart(tmp_path):
     plan(first, texts=("一", "二"), chunk=2)
     run = first.poll("slave-a", "STUDIO", None)["run"]
     first.start("slave-a", run["id"], run["epoch"])
-    data = b"RIFF" + b"\0" * 16
+    data = wav_bytes(b"store")
     first.upload("slave-a", run["id"], run["items"][0]["id"], run["epoch"], data,
                  hashlib.sha256(data).hexdigest())
     del first
@@ -77,7 +78,7 @@ def test_receipts_survive_so_a_batch_can_finish_after_restart(tmp_path):
     assert len(task["received"]) == 1, "回执必须一起活下来"
     assert second.poll("slave-a", "STUDIO", None, run=run["id"], epoch=run["epoch"])["run"]
     # 只补第二条，然后正常收尾。
-    other = b"RIFF" + b"\1" * 16
+    other = wav_bytes(b"store2")
     second.upload("slave-a", run["id"], run["items"][1]["id"], run["epoch"], other,
                   hashlib.sha256(other).hexdigest())
     answer = second.commit("slave-a", run["id"], run["epoch"],

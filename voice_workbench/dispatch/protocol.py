@@ -100,6 +100,12 @@ DEFAULT_CHUNK = 8
 # 同一段文本最多被派几次。第三次还失败，说明不是网络抖动而是内容本身有问题，
 # 继续派只会把池子搅乱。
 MAX_ATTEMPTS = 3
+# 同一台从机对同一条任务最多失败几次。没有这条时，一台驱动坏掉的机器可以
+# 连续吃掉三次机会，把本来能由别的机器算出来的段判死。
+MAX_ATTEMPTS_PER_PEER = 2
+# 一台从机连续失败几次后冷却多久（秒）。冷却针对「设备」，不是「任务」：
+# 坏机器不该在下一批活里继续撞墙。
+PEER_COOLDOWN = 300.0
 
 # 结果回传的校验头。主端不信任「文件大小差不多」这件事。
 DIGEST_HEADER = "X-Digest"
@@ -109,6 +115,9 @@ SLAVE_HEADER = "X-Slave"
 EPOCH_HEADER = "X-Epoch"
 ITEM_HEADER = "X-Item"
 PROTOCOL_HEADER = "X-Protocol"
+# 单条的 spec 摘要。主端用它挡住「旧 take / 旧音色」的迟到结果：item id 已经
+# 绑定了 spec，但客户端仍可能拿着旧 run 的 item 回传，落盘前再核对一次。
+SPEC_HEADER = "X-Spec"
 # 长期身份。配对码只用于 enroll，之后每次请求都带这个。
 TOKEN_HEADER = "Authorization"
 
@@ -122,6 +131,7 @@ ERRORS = {
     "DISPATCH_UNKNOWN_RUN": (404, "这一批已经不在主电脑的池子里"),
     "DISPATCH_NOT_OWNER": (409, "这个任务已经派给了另一台电脑"),
     "DISPATCH_STALE_EPOCH": (409, "这一批已经被重新派过，当前结果不再有效"),
+    "DISPATCH_STALE_SPEC": (409, "这一条的文本、音色或参数已经变过，结果作废"),
     "DISPATCH_ITEM_UNKNOWN": (404, "这一条不属于当前批次"),
     "DISPATCH_DIGEST": (422, "回传的文件校验不通过，已丢弃"),
     "DISPATCH_BAD_AUDIO": (422, "回传的音频长度不合理，已丢弃"),
@@ -239,7 +249,8 @@ __all__ = [
     "ORPHANED", "ENROLLED", "IDLE", "BUSY", "NEEDS_ASSETS", "UNSUPPORTED", "REVOKED",
     "OFFLINE", "OFF", "CONNECTING", "WAITING", "AGENT_RUNNING", "AGENT_ERROR",
     "LEASE_SECONDS", "DEFAULT_LEASE", "UPLOAD_GRACE", "DEFAULT_DEADLINE", "MAX_ATTEMPTS",
+    "MAX_ATTEMPTS_PER_PEER", "PEER_COOLDOWN",
     "DIGEST_HEADER", "SLAVE_HEADER", "EPOCH_HEADER", "ITEM_HEADER", "PROTOCOL_HEADER",
-    "TOKEN_HEADER", "ERRORS", "task_id", "item_key", "spec_digest", "item_id",
+    "SPEC_HEADER", "TOKEN_HEADER", "ERRORS", "task_id", "item_key", "spec_digest", "item_id",
     "token_hash", "token_matches", "negotiate", "settings", "error_body",
 ]

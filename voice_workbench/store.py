@@ -347,15 +347,15 @@ class Store:
         """把别处算好的音频登记成这一段的结果（主仆模式的回填）。
 
         和 finish() 只差准入条件：finish 认的是自己刚标成 running 的行，这里认
-        queued / failed / cancelled——远程回填时那段可能从没在本机跑过，也可能
-        本地试过一次失败了。running 一律不认：本机正在生成它，谁先完成谁算数，
-        远程结果只留在 inbox 里当备份。
+        queued / failed——远程回填时那段可能从没在本机跑过，也可能本地试过
+        一次失败了。running 与 cancelled 一律不认：前者是本机正在生成，后者
+        是用户已经取消，远程迟到的结果不该把作品重新拉回「完成」。
         """
         with self.lock, self.db:
             cursor = self.db.execute("""UPDATE segments SET status='done',audio=?,error=NULL,cached=0,
                 duration=COALESCE(?,duration),generation_seconds=COALESCE(?,generation_seconds),
                 inference=COALESCE(?,inference)
-                WHERE job_id=? AND idx=? AND status IN ('queued','failed','cancelled')""",
+                WHERE job_id=? AND idx=? AND status IN ('queued','failed')""",
                 (audio, duration, generation_seconds,
                  json.dumps(inference) if inference else None, job_id, index))
             self._refresh(job_id)

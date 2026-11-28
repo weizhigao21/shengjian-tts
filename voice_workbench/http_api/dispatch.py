@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Request
 
+from ..config import voice_fingerprint
 from ..errors import VoiceError
 from .context import manager, get_job
 
@@ -67,12 +68,49 @@ def dispatch_plan(body: dict, request: Request):
              if item["text"].strip() and item["status"] in ("queued", "failed")]
     if not items:
         raise VoiceError("EMPTY_TEXT", "这个作品没有待生成的片段", stage="派发任务")
+    # 参考音频/模型换了，音色 id 往往不变；只按 id 判重会把新参数派成旧任务。
+    fingerprint = str(job.get("fingerprint") or next(
+        (item.get("fingerprint") for item in job["segments"] if item.get("fingerprint")), ""))
+    if not fingerprint:
+        try:
+            fingerprint = voice_fingerprint(voice) if voice else ""
+        except Exception:              # noqa: BLE001 - 指纹算不出来不该挡住派发
+            fingerprint = ""
     answer = m.handoff.hub.plan(job.get("display_title") or job.get("title") or "未命名",
                                 voice.get("id") or job.get("model_name") or "",
                                 job.get("overrides"), items,
                                 chunk=int(body["chunk"]) if body.get("chunk") else None,
-                                job=str(job.get("id") or ""))
-    return {**answer, "dispatch": m.handoff.hub.snapshot()}
+                                job=str(job.get("id") or ""), fingerprint=fingerprint,
+                                retry_failed=bool(body.get("retry_failed", True)))
+    # 手动派发也要暂停本地取活：否则本地队列和远端池子会同时算同一段，
+    # 远端结果回来时本地正在 running，adopter 只能跳过，白跑一趟。
+    paused = m.store.pause_segments(str(job.get("id") or ""),
+                                    [int(item["idx"]) for item in items], paused=True)
+    return {**answer, "paused": paused, "dispatch": m.handoff.hub.snapshot()}
+
+
+@router.post("/handoff/dispatch/retry")
+def dispatch_retry(body: dict, request: Request):
+    """手动重派失败的批次。带 `task_ids` 指定；否则重派该作品所有失败任务。"""
+    m = manager(request)
+    hub = m.handoff.hub
+    ids = body.get("task_ids")
+    if ids is None and body.get("job_id"):
+        job = str(body.get("job_id"))
+        ids = [task["id"] for task in hub.task_list(job=job, state="failed")]
+    retried = hub.retry(ids or [])
+    return {"retried": retried, "dispatch": hub.snapshot()}
+
+
+@router.post("/handoff/dispatch/cancel")
+def dispatch_cancel(body: dict, request: Request):
+    """撤下一条派发任务；运行中的从机会在下一次 poll 停手。"""
+    m = manager(request)
+    task_id = str(body.get("task_id") or "")
+    if not task_id:
+        raise VoiceError("DISPATCH_BAD_REQUEST", "缺少 task_id", stage="取消任务")
+    done = m.handoff.hub.cancel_task(task_id)
+    return {"ok": done, "dispatch": m.handoff.hub.snapshot()}
 
 
 @router.post("/handoff/dispatch/clear")

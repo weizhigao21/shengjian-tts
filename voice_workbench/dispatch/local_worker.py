@@ -168,22 +168,22 @@ class LocalWorker:
             return
 
         segments = progress.get("segments") or []
-        broken = [item for item in segments if item.get("status") != "done"]
-        if not segments or broken:
-            reason = ""
-            if broken and isinstance(broken[0].get("error"), dict):
-                reason = broken[0]["error"].get("message") or ""
-            self._fail(hub, ident, reason or "本机这一单没有生成出音频")
+        if not segments:
+            self._fail(hub, ident, "本机这一单没有生成出音频")
             return
         wanted = task.get("items") or []
         if len(segments) != len(wanted):
             self._fail(hub, ident, f"生成了 {len(segments)} 段，任务要的是 {len(wanted)} 段")
             return
+        delivered, broken = 0, []
         for position, item in enumerate(segments):
+            if item.get("status") != "done":
+                broken.append(item)
+                continue
             path = Path(str(item.get("audio") or ""))
             if not path.is_file():
-                self._fail(hub, ident, "本机生成的音频不在磁盘上")
-                return
+                broken.append(item)
+                continue
             data = path.read_bytes()
             # 交回用任务里的 idx，不是本机生成的 idx：主端按它找原片段。
             try:
@@ -192,7 +192,17 @@ class LocalWorker:
             except (ValueError, LookupError, PermissionError) as exc:
                 self._fail(hub, ident, f"回传被拒：{exc}")
                 return
-        hub.report("master-local", ident, p.DONE, len(segments), len(segments))
+            delivered += 1
+        if broken:
+            reason = ""
+            if isinstance(broken[0].get("error"), dict):
+                reason = broken[0]["error"].get("message") or ""
+            # 好的段已经交回主端账本，再按失败报：缺的段回池子重排，已收的
+            # 条目不重算（v3 commit 与 adopter 都按回执认）。
+            hub.report("master-local", ident, p.FAILED, delivered, len(wanted),
+                       reason or f"{len(broken)} 段没有生成出音频")
+            return
+        hub.report("master-local", ident, p.DONE, delivered, len(wanted))
         with self.lock:
             self.finished += 1
             self.current = ""

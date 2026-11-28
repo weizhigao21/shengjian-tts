@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import threading
 import time
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -59,7 +60,11 @@ class FakeManager:
             items = []
             for idx, segment in enumerate(segments):
                 path = self.audio / f"{jid}-{idx}.wav"
-                path.write_bytes(b"RIFF" + bytes([idx % 251]) * 64)
+                with wave.open(str(path), "wb") as audio:
+                    audio.setnchannels(1)
+                    audio.setsampwidth(2)
+                    audio.setframerate(16000)
+                    audio.writeframes(bytes([idx % 251]) * 64)
                 items.append({"idx": idx, "status": "done", "audio": str(path), "error": None,
                               "inference": {"backend": "qwen3_batch",
                                             "batch_size": len(segments),

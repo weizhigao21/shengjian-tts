@@ -26,6 +26,15 @@ def handoff_device_batch(slave: str, body: dict, request: Request):
     return {"slave": slave, "batch": value}
 
 
+@router.post("/handoff/peers/{slave}/revoke")
+def handoff_peer_revoke(slave: str, request: Request):
+    """把一台从机踢出派活池：token 立刻失效，它的 poll/enroll 都回 403。"""
+    m = manager(request)
+    revoked = m.handoff.hub.revoke(slave)
+    return {"slave": slave, "revoked": bool(revoked),
+            "dispatch": m.handoff.hub.snapshot()}
+
+
 @router.get("/handoff")
 def handoff_status(request: Request):
     m = manager(request)

@@ -53,8 +53,10 @@ def dispatch_submission(manager, job) -> int:
         return 0
     # 重复提交同一 generation 时 plan 会认出已有的任务（reused）：池子仍然
     # 占着这些片段，暂停照做——本地不能又开始算它们。
+    fingerprint = str(job.get("fingerprint") or next(
+        (s.get("fingerprint") for s in job.get("segments") or [] if s.get("fingerprint")), ""))
     hub.plan(job.get("display_title") or job.get("title") or "未命名",
-             voice_id, job.get("overrides"), items, job=job_id)
+             voice_id, job.get("overrides"), items, job=job_id, fingerprint=fingerprint)
     manager.store.pause_segments(job_id, [item["idx"] for item in items], paused=True)
     return len(items)
 

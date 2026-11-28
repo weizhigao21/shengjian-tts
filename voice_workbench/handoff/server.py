@@ -924,6 +924,11 @@ class _Handler(BaseHTTPRequestHandler):
         """
         state = self._state()
         hub = state.hub
+        if int(hub.protocol) < dispatch.PROTOCOL:
+            body = dispatch.error_body("DISPATCH_VERSION",
+                                       min_protocol=dispatch.PROTOCOL_MIN,
+                                       max_protocol=hub.protocol)
+            return self._json_body(body, 409)
         slave = self._slave_header()
         code = hub.authorize(slave, self._bearer()) if slave else "DISPATCH_BAD_TOKEN"
         if code:
@@ -978,7 +983,8 @@ class _Handler(BaseHTTPRequestHandler):
                     return self._dispatch_error("DISPATCH_TOO_LARGE")
                 return self._json_body(hub.upload(
                     slave, tail[1], tail[3], self.headers.get(dispatch.EPOCH_HEADER) or 0,
-                    data, self.headers.get(dispatch.DIGEST_HEADER) or ""), 200)
+                    data, self.headers.get(dispatch.DIGEST_HEADER) or "",
+                    spec=self.headers.get(dispatch.SPEC_HEADER) or ""), 200)
         except LookupError as exc:
             return self._dispatch_error(str(exc))
         except PermissionError as exc:

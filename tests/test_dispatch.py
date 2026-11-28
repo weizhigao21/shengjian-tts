@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import time
+import wave
 from pathlib import Path
 
 import pytest
@@ -32,7 +34,15 @@ class Clock:
 
 
 def wav_bytes(seed=b"x"):
-    return b"RIFF" + b"\0\0\0\0WAVE" + seed * 8
+    """一个能通过主端校验的最小 WAV；以前这里只是 RIFF 头，坏音频拦不住。"""
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as stream:
+        stream.setnchannels(1)
+        stream.setsampwidth(2)
+        stream.setframerate(16000)
+        payload = (seed or b"x") * 200
+        stream.writeframes(payload[: len(payload) - (len(payload) % 2)])
+    return buffer.getvalue()
 
 
 # -- 任务池 ---------------------------------------------------------------

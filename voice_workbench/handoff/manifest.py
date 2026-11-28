@@ -190,9 +190,10 @@ def _data_entries(data_dir: Path, scope: str, cache: dict, snapshot: Path | None
                 add(path, "voice")
             elif name == "tasks.sqlite3":
                 # Hand over a consistent snapshot, never a live database mid-write.
-                # Without one the database is left out entirely: a copy that still
-                # depends on an uncheckpointed WAL would be silently corrupt.
-                if snapshot is not None and snapshot.is_file():
+                # Only the full mirror carries the library: a batch handover that
+                # replaces the slave's tasks.sqlite3 would delete every work the
+                # slave itself has produced.
+                if scope == "full" and snapshot is not None and snapshot.is_file():
                     add(snapshot, "library", name="tasks.sqlite3")
             elif name == "scan.json":
                 add(path, "model")
