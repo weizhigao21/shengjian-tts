@@ -93,8 +93,12 @@ def test_local_worker_reports_master_metrics(tmp_path):
 # -- 界面：占位与逐台显示 ----------------------------------------------------
 
 
+_APP = None    # 模块级引用：否则 QApplication 被回收后控件还活着，下一次建新实例直接崩
+
+
 @pytest.fixture
 def panel(qtbot=None):
+    global _APP
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     pytest.importorskip("PyQt6")
@@ -102,7 +106,7 @@ def panel(qtbot=None):
     from voice_workbench.desktop.pairing.master import MasterPanel
     from voice_workbench.desktop.settings.common import SettingsComponents
 
-    QApplication.instance() or QApplication([])
+    _APP = QApplication.instance() or QApplication([])
 
     class Stub(QWidget, SettingsComponents):
         def __init__(self):

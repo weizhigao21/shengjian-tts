@@ -373,6 +373,21 @@ class MasterHub:
                 self.note(f"作品取消，池子里撤下 {cancelled} 个任务", "warn")
             return cancelled
 
+    def set_peer_limit(self, slave: str, batch) -> dict:
+        """设备卡上的「每批 N 条」：存在 peer 上，随 poll 下发给那台机器。"""
+        value = max(1, min(8, int(batch or 0) or 1))
+        with self.lock:
+            peer = self.peers.setdefault(str(slave or ""), {"id": str(slave or "")})
+            peer["seen"] = self.clock()      # 没有 seen 的 peer 会被 _expire 当僵尸清掉
+            peer["limit"] = {"batch": value}
+            peer["limit_at"] = self.clock()
+            return dict(peer["limit"])
+
+    def peer_limit(self, slave: str):
+        with self.lock:
+            peer = self.peers.get(str(slave or ""))
+            return dict(peer.get("limit") or {}) if peer else {}
+
     def set_peer_metrics(self, slave: str, metrics) -> None:
         """把一台设备的资源快照挂到 peer 上（本机工人用它上报主电脑自己的指标）。
 
@@ -607,6 +622,7 @@ class MasterHub:
             now = self.clock()
             peer = self._peer(slave, name, voices)
             peer["protocol"] = int(protocol)
+            limit = dict(peer.get("limit") or {})
             # 从机随 poll 捎来的资源快照：设备卡显示每台的 CPU/GPU/内存。
             if isinstance(metrics, dict):
                 peer["metrics"] = metrics
@@ -626,6 +642,7 @@ class MasterHub:
                     self._renew(task, now, self.lease_v3)
                     peer["state"] = p.BUSY
                     return {"run": self._run_view(task), "lease": self.lease_v3,
+                            "limit": limit,
                             "commands": [], "server_time": now, "protocol": p.PROTOCOL,
                             "hint": ""}
                 # 这一批已经不是它的了（超时被回收/已 commit）。不报错，继续领新活：
@@ -634,9 +651,10 @@ class MasterHub:
             if task is not None:
                 peer["state"] = p.BUSY
                 return {"run": self._run_view(task), "lease": self.lease_v3,
+                        "limit": limit,
                         "commands": [], "server_time": now, "protocol": p.PROTOCOL, "hint": ""}
             peer["state"] = p.IDLE
-            return {"run": None, "lease": self.lease_v3, "commands": [],
+            return {"run": None, "lease": self.lease_v3, "limit": limit, "commands": [],
                     "server_time": now, "protocol": p.PROTOCOL, "hint": self.hint_for(voices)}
 
     def start(self, slave: str, run: str, epoch) -> dict:
@@ -916,6 +934,7 @@ class MasterHub:
                                "state": peer.get("state") or "",
                                "protocol": int(peer.get("protocol") or 0),
                                "idle": round(max(0.0, self.clock() - float(peer.get("seen") or 0)), 1),
+                               "limit": peer.get("limit"),
                                "metrics": peer.get("metrics"),
                                "metrics_age": (round(self.clock() - float(peer.get("metrics_at") or 0), 1)
                                                if peer.get("metrics_at") else None)}

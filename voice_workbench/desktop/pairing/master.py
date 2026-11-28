@@ -18,7 +18,7 @@ import time
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import (
-    QCheckBox, QComboBox, QHBoxLayout, QProgressBar, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QHBoxLayout, QProgressBar, QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from ...dispatch.metrics import MetricsSampler
@@ -159,6 +159,8 @@ class MasterPanel(QWidget):
         self.device_rows_layout.setContentsMargins(0, 0, 0, 0)
         self.device_rows_layout.setSpacing(10)
         self._device_rows = {}
+        self.batch_until = {}          # 刚点过的设备批量宽限期（轮询不回写）
+        self.state_chunk = 0           # 当前分组条数，作为「每批」的缺省值
         self.slaves_card = settings_group([settings_row(
             "已连的设备", self.devices_note, ())])
         self.slaves_card.layout().addWidget(self.device_rows)
@@ -387,6 +389,7 @@ class MasterPanel(QWidget):
                         planned, refused)
 
     def _render_dispatch(self, snapshot):
+        self.state_chunk = int(snapshot.get("chunk") or 0)
         counts = snapshot.get("counts") or {}
         total = snapshot.get("total") or 0
         failed = snapshot.get("failed") or []
@@ -500,14 +503,39 @@ class MasterPanel(QWidget):
                 who_label.setWordWrap(True)
                 metrics_label = label("", "hint")
                 metrics_label.setWordWrap(True)
+                # 「每批 N 条」：这台设备一次处理几条（影响批量推理的合批上限）。
+                # 从机随 poll 收到、落到它自己的批量后端；「本机」那行管主电脑自己。
+                spin = QSpinBox()
+                spin.setRange(1, 8)
+                spin.setFixedWidth(70)
+                spin.setSuffix(" 条/批")
+                spin.setToolTip("这台设备一次处理几条文本（批量推理的合批上限，1–8）")
+                spin.valueChanged.connect(lambda value, target=pid: self.set_device_batch(target, value))
+                line_row = QHBoxLayout()
+                line_row.setContentsMargins(0, 0, 0, 0)
+                line_row.setSpacing(8)
+                line_row.addWidget(metrics_label, 1)
+                line_row.addWidget(spin)
                 layout.addWidget(who_label)
-                layout.addWidget(metrics_label)
+                layout.addLayout(line_row)
                 self.device_rows_layout.addWidget(row)
-                self._device_rows[pid] = (row, who_label, metrics_label)
-            _, who_label, metrics_label = self._device_rows[pid]
+                self._device_rows[pid] = (row, who_label, metrics_label, spin)
+            _, who_label, metrics_label, spin = self._device_rows[pid]
             who_label.setText(line)
             metrics_label.setText(self._metrics_line(peer))
+            if time.time() >= self.batch_until.get(pid, 0.0):
+                value = int((peer.get("limit") or {}).get("batch") or self.state_chunk or 8)
+                spin.blockSignals(True)
+                spin.setValue(max(1, min(8, value)))
+                spin.blockSignals(False)
         self._sync_device_rows(seen)
+
+    def set_device_batch(self, slave: str, value: int):
+        """设备卡上的「每批 N 条」：写进主端配置并随 poll 下发给那台设备。"""
+        self.batch_until[slave] = time.time() + 2.5
+        action = lambda client: checked(client.post(f"/handoff/device/{slave}/batch",
+                                                    json={"batch": int(value)}))
+        self.owner.call(action, lambda answer: None, lambda message: None)
 
     def _sync_device_rows(self, seen):
         """下线/消失的设备把行撤掉，避免残留上次会话的幽灵。"""

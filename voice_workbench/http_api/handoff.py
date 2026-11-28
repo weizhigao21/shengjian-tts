@@ -11,9 +11,28 @@ from .context import manager
 router = APIRouter()
 
 
+@router.post("/handoff/device/{slave}/batch")
+def handoff_device_batch(slave: str, body: dict, request: Request):
+    """设备卡上「每批 N 条」：写进 hub（随 poll 下发）+ 落到配置，重启后还在。"""
+    m = manager(request)
+    try:
+        value = max(1, min(8, int(body.get("batch") or 0)))
+    except (TypeError, ValueError):
+        raise VoiceError("DISPATCH_BAD_REQUEST", "每批条数必须是 1–8 的整数", stage="设备设置") from None
+    m.handoff.hub.set_peer_limit(slave, value)
+    limits = dict(m.config.dispatch_settings().get("limits") or {})
+    limits[slave] = value
+    m.config.save_dispatch({"limits": limits})
+    return {"slave": slave, "batch": value}
+
+
 @router.get("/handoff")
 def handoff_status(request: Request):
     m = manager(request)
+    # 重启后把配置里的设备批量灌回 hub（peer 只活在内存里）。
+    for slave, value in (m.config.dispatch_settings().get("limits") or {}).items():
+        if slave in m.handoff.hub.peers:
+            m.handoff.hub.set_peer_limit(slave, value)
     answer = m.handoff.status()
     dispatch = answer.get("dispatch")
     if isinstance(dispatch, dict):

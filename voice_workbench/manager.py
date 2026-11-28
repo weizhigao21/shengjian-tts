@@ -444,8 +444,22 @@ class Manager(BatchExecution, InferenceTelemetry):
                 if cancelled.is_set() or self.stopping.is_set():
                     return
                 runner = self._runner(slot, capacity)
+                # 纯批量从机没有原生引擎：**真实**统一引擎缺可执行文件时立刻
+                # 失败并说清，绝不进入引擎启动的 120 秒等待与随后的重试循环——
+                # 那会把槽位和推理锁一起挂死（真机表现：一条 generating 的僵尸
+                # 槽位，队列全不动，连取消都拿不到锁）。测试里的假 runner 没有
+                # native 引擎，不该被这条守卫误伤。
+                text_voice = item["voice"]
+                if (getattr(runner, "native", None) is not None
+                        and text_voice.get("backend") == "audio_cpp"
+                        and not Path(str(text_voice.get("engine_executable") or "")).is_file()):
+                    raise VoiceError("ENGINE_MISSING",
+                                     "这台电脑没有安装原生推理引擎，这条只能走批量后端",
+                                     "把任务整批派给有批量环境的机器，或在本机「设置 → 引擎」里安装推理程序。",
+                                     "推理")
             if voice_fingerprint(voice) != fingerprint:
                 raise VoiceError("VOICE_VERSION_CHANGED", "排队期间模型或参考音频发生变化", "恢复原文件或按新配置提交任务。", "配置检查")
+
             key = hashlib.sha256((fingerprint + "\n" + item["text"]).encode("utf-8")).hexdigest()
             transient = item["audio_storage"] == "temporary"
             if transient:

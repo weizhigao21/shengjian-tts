@@ -16,6 +16,7 @@ class ManagerRuntime:
         # 前缀是给人看的来源标记：从机库里应该一眼看出这条是别人派来的。
         # 自测用空前缀，否则标题会变成「[主电脑] [自测] …」，两次前缀等于没说。
         self.prefix = prefix
+        self._batch_limit = 0          # 主端下发的每批条数（0 = 没下发过）
         self._voices: list[str] | None = None
         self._voices_at = 0.0
 
@@ -92,6 +93,21 @@ class ManagerRuntime:
                              "seconds": item.get("generation_seconds")})
         return {"status": status, "completed": job.get("completed", 0), "total": job.get("total", 0),
                 "segments": resolved}
+
+    def set_batch_limit(self, size) -> bool:
+        """主端在设备卡上设的「每批 N 条」：写入本机批量后端。返回是否真的变了。"""
+        try:
+            value = int(size or 0)
+        except (TypeError, ValueError):
+            return False
+        if not 1 <= value <= 8 or value == self._batch_limit:
+            return False
+        apply = getattr(getattr(self.manager, "batch", None), "set_max_batch", None)
+        if apply is None:
+            return False
+        apply(value)
+        self._batch_limit = value
+        return True
 
     def cancel(self, job_id: str):
         self.manager.store.cancel(job_id)

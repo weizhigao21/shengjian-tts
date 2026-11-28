@@ -447,6 +447,14 @@ class Agent:
             pass
         answer = self._post("/dispatch/poll", payload) or {}
         self.declared = voices
+        # 主端在设备卡上设的「每批 N 条」：随 poll 下发，落到本机批量后端。
+        # 失败不打断认领——这是调优，不是前提。
+        limit = answer.get("limit")
+        if isinstance(limit, dict) and limit.get("batch"):
+            try:
+                self.runtime.set_batch_limit(int(limit["batch"]))
+            except Exception as exc:       # noqa: BLE001
+                self._note(f"批量条数下发未能应用：{exc}", "warn")
         return answer
 
     def _start(self, run: dict):

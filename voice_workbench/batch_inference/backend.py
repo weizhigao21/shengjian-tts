@@ -161,6 +161,21 @@ class BatchBackend:
                  f'未组成可用批次，使用原生引擎；冷模型启动门槛为 {self.settings.min_batch_size} 条兼容文本。')
         return {"backend": "native", "route_reason": route}
 
+    def set_max_batch(self, size) -> int:
+        """运行时调整每批条数（主端设备卡里「每批 N 条」下发到这里）。
+
+        只改配置对象：批量在每次 claim 时读 settings，不需要重启 worker，
+        也不影响已加载的权重。上下界与设置页一致（1..8）。
+        """
+        value = max(1, min(8, int(size or 0) or 1))
+        with self.manager.lock:
+            self.settings = self.settings.model_copy(update={
+                "max_batch_size": value,
+                "min_batch_size": min(self.settings.min_batch_size, value),
+            })
+            self.adaptive.cap = min(self.adaptive.cap, value)
+        return value
+
     def select(self, store, job, item):
         if (self.reason or self.setup.busy or item.get("inference_mode") == "native"
                 or (job["id"], item["generation"]) in self.failures):

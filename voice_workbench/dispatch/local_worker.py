@@ -112,8 +112,14 @@ class LocalWorker:
 
     def _report_metrics(self):
         """把本机指标挂到设备卡的「本机」行；闸门不过时也要更新，否则永远旧数据。"""
-        if self.enabled():
-            self.manager.handoff.hub.set_peer_metrics("master-local", self.metrics.snapshot())
+        if not self.enabled():
+            return
+        hub = self.manager.handoff.hub
+        hub.set_peer_metrics("master-local", self.metrics.snapshot())
+        # 本机那行的「每批 N 条」：与从机同一套下发，落到主电脑自己的批量后端。
+        limit = hub.peer_limit("master-local")
+        if limit.get("batch"):
+            self.runtime.set_batch_limit(int(limit["batch"]))
 
     def _tick(self) -> bool:
         """一轮：过闸门、认领、算完交回。返回是否真的干了活（False=空转）。"""
