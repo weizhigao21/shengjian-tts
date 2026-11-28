@@ -283,7 +283,7 @@ class MasterHub:
 
     def plan(self, title: str, voice: str, overrides: dict | None, texts, chunk: int | None = None,
              job: str = "", take: int = 0, fingerprint: str = "",
-             retry_failed: bool = False) -> dict:
+             retry_failed: bool = False, priority: int = 0) -> dict:
         """把若干条文本切成任务放进池子；已存在的内容不会被重复入池。
 
         `texts` 两种形状都收：纯字符串（自测、无作品的场景）与
@@ -292,6 +292,8 @@ class MasterHub:
         `fingerprint` 是参考音频+模型的指纹，不是音色 id：id 不变而参考音频换了
         时必须产生新的 item / task，否则旧任务会被判成「已经派过」。
         `retry_failed=True` 只给用户手动重派用：自动分流不重试内容错误。
+        `priority` 越大越先派；同优先级仍按入池顺序 FIFO。本轮没有时间片
+        aging，持续的高优先级流量仍会延后低优先级任务。
         """
         # 不传就用配置里的每批条数；传了就按传的（界面、自测、外部脚本都可以指定）。
         chunk = self.settings["chunk"] if chunk is None else max(1, int(chunk))
@@ -377,7 +379,7 @@ class MasterHub:
                         "epoch": 0, "received": {}, "started_at": 0.0, "deadline": 0.0,
                         "run_state": "", "partial": False, "orphaned_at": 0.0,
                         "peers_tried": [], "failure_by": {},
-                        "adopted_count": 0, "skipped_count": 0,
+                        "adopted_count": 0, "skipped_count": 0, "priority": int(priority or 0),
                         "created": self.clock(), "updated": self.clock()}
                 self.tasks[ident] = task
                 self.order.append(ident)
@@ -732,7 +734,8 @@ class MasterHub:
                 task["slave_name"] = name or task["slave_name"]
                 self._renew(task, now, lease)
                 return task
-        for ident in self.order:
+        for ident in sorted(self.order, key=lambda key: -int(
+                (self.tasks.get(key) or {}).get("priority") or 0)):
             task = self.tasks[ident]
             if task["state"] != p.QUEUED:
                 continue

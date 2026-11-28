@@ -41,6 +41,7 @@ DEFAULTS = {
     "epoch": 0, "received": {}, "started_at": 0.0, "deadline": 0.0,
     "run_state": "", "partial": False, "orphaned_at": 0.0,
     "peers_tried": [], "failure_by": {}, "adopted_count": 0, "skipped_count": 0,
+    "priority": 0,
     "created": 0.0, "updated": 0.0,
 }
 
@@ -502,6 +503,7 @@ def _normalize(task: dict) -> dict:
     value["done"] = int(value.get("done") or 0)
     value["progress"] = int(value.get("progress") or 0)
     value["take"] = int(value.get("take") or 0)
+    value["priority"] = int(value.get("priority") or 0)
     value["adopted_count"] = int(value.get("adopted_count") or 0)
     value["skipped_count"] = int(value.get("skipped_count") or 0)
     if not isinstance(value.get("peers_tried"), list):

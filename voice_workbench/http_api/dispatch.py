@@ -81,7 +81,8 @@ def dispatch_plan(body: dict, request: Request):
                                 job.get("overrides"), items,
                                 chunk=int(body["chunk"]) if body.get("chunk") else None,
                                 job=str(job.get("id") or ""), fingerprint=fingerprint,
-                                retry_failed=bool(body.get("retry_failed", True)))
+                                retry_failed=bool(body.get("retry_failed", True)),
+                                priority=int(body.get("priority") or 0))
     # 手动派发也要暂停本地取活：否则本地队列和远端池子会同时算同一段，
     # 远端结果回来时本地正在 running，adopter 只能跳过，白跑一趟。
     paused = m.store.pause_segments(str(job.get("id") or ""),

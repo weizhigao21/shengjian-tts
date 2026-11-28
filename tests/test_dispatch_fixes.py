@@ -124,6 +124,24 @@ def test_peer_is_cooled_down_after_three_failures(tmp_path):
     assert other is not None and other["id"] == tasks[1]
 
 
+def test_priority_tasks_go_before_normal_but_keep_fifo(tmp_path):
+    hub = MasterHub(tmp_path)
+    low = hub.plan("低", "voice-1", None, [{"idx": 1, "text": "低"}],
+                   chunk=1, job="j-low")["created"][0]
+    high = hub.plan("高", "voice-1", None, [{"idx": 1, "text": "高"}],
+                    chunk=1, job="j-high", priority=5)["created"][0]
+
+    run = hub.poll("slave-a", "STUDIO")["run"]
+    assert run["id"] == high
+    assert hub.tasks[low]["state"] == p.QUEUED
+
+    # 同优先级仍按入池顺序：先派先入池的那条。
+    high2 = hub.plan("高2", "voice-1", None, [{"idx": 1, "text": "高2"}],
+                     chunk=1, job="j-high2", priority=5)["created"][0]
+    other = hub.poll("slave-b", "LAPTOP")["run"]
+    assert other["id"] == high2
+
+
 def test_cancel_job_takes_a_running_task_away(tmp_path):
     hub = MasterHub(tmp_path)
     ident = _plan(hub, [{"idx": 1, "text": "一"}])["created"][0]
