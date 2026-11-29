@@ -58,7 +58,9 @@ def _gpu():
             ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=5, creationflags=0x08000000).stdout
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, AttributeError):
+        # AttributeError 通常来自测试里替换掉的 Popen 假对象没有上下文管理器；
+        # 采样线程不能因为一次资源探测异常就把整个进程的 stderr 刷出堆栈。
         return None
     first = raw.strip().splitlines()
     if not first:

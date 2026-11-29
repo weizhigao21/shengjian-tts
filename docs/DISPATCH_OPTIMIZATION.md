@@ -87,7 +87,7 @@
 | P2-1 | 一 peer 一单；无容量/显存/长度配对/优先级/aging | `hub.py` _take | 强卡闲置、弱卡 OOM、padding 浪费 | 部分完成：priority + aging + 长度配对 + 容量/显存软感知；一 peer 多单遗留 |
 | P2-2 | 7 天任务全量驻留；`order` 只增不减；inbox 无 GC；save_tasks 伪批量 | `hub.py`、`store.py` | 长期运行内存/IO/磁盘线性增长 | 已验证（order/inbox/内存/账本均回收） |
 | P2-3 | hub 1006 行、v2/v3 双写路径、无类型模型、死代码 | `hub.py` | 新人按文档误判，改一处要动两套 | 部分完成：调度排序抽到 `scheduler.py`；hub 拆分/v2-v3 收敛/类型模型仍遗留 |
-| P2-4 | 缺崩溃/并发/坏音频/陈旧 spec/手动派发/deadline 用例 | `tests/` | 上述缺陷无法被 CI 拦住 | 部分完成：新增 peer 冷却、CAS、本机部分成功；并发/崩溃仍缺 |
+| P2-4 | 缺崩溃/并发/坏音频/陈旧 spec/手动派发/deadline 用例 | `tests/` | 上述缺陷无法被 CI 拦住 | 部分完成：并发上传、手动派发暂停/恢复、metrics 异常守卫；崩溃续跑仍缺 |
 | P2-5 | `dispatch.protocol=2` 只拦 enroll，poll/run 仍走 v3 | `server.py` | 回滚开关名不副实 | 已验证 |
 
 ## 5. 修复方案
@@ -234,7 +234,7 @@ cd E:\code\集成文本生语音程序
 .venv\Scripts\python.exe -m pytest tests -q --no-header
 ```
 
-本轮实测：全量 `pytest tests -q --no-header` 为 `1294 passed, 2 skipped, 3 warnings`（5:31）。其中 2 条是依赖库弃用提示，1 条是测试期间 metrics 采样线程的 `Popen` 上下文告警。相关 20 个 dispatch/handoff 文件仍为 238 passed。
+本轮实测：全量 `pytest tests -q --no-header` 为 `1295 passed, 2 skipped, 2 warnings`（5:14）。两条 warning 都是 Starlette/httpx 的依赖弃用提示；metrics 采样线程的异常告警已由 `_gpu` 的异常守卫消除。相关 20 个 dispatch/handoff 文件仍为 238 passed。
 
 ## 7. 进度记录
 
@@ -258,6 +258,7 @@ cd E:\code\集成文本生语音程序
 | 2026-11-29 | P1-3 补上传宽限补传回归 | 汇总回归 237 passed；真机 kill 恢复仍遗留 |
 | 2026-11-29 | 全量 `pytest tests` | 1293 passed, 2 skipped, 2 warnings（5:23） |
 | 2026-11-29 | P0-2 路由级暂停/恢复用例 | 全量回归 1294 passed, 2 skipped |
+| 2026-11-29 | P2-4 metrics 线程异常守卫 | 全量回归 1295 passed, 2 skipped, 2 warnings |
 
 ## 8. 风险与回滚
 

@@ -30,6 +30,14 @@ def test_gpu_query_returns_none_or_sane_values():
     assert 0 < gpu["gpu_used_mb"] <= gpu["gpu_total_mb"]
 
 
+def test_gpu_query_survives_a_broken_popen_context(monkeypatch):
+    """测试替身/异常驱动可能让 Popen 没有上下文管理器；采样线程不能因此崩。"""
+    monkeypatch.setattr("voice_workbench.dispatch.metrics.subprocess.run",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(AttributeError("__enter__")))
+    assert _gpu() is None
+
+
+
 def test_sampler_reports_cpu_after_two_samples():
     sampler = MetricsSampler(autostart=False)
     sampler._sample()
