@@ -725,6 +725,47 @@ class MasterHub:
             return True
         return False
 
+    def _capacity_rank(self, task: dict, peer: dict, now: float) -> tuple:
+        """同一有效优先级内的容量/显存次级排序，不改变 priority/aging 的主序。
+
+        两个软约束：
+        - 从机设备卡上的「每批 N 条」是它的安全批量。剩余条目超过 N 的任务
+          排在同优先级的「刚好放得下」任务后面，少让批量后端再拆一次。
+        - GPU 余量低于 10% 时，按剩余条目数从少到多挑，先给小批让显存缓过来；
+          数据过期或没有 nvidia-smi 时完全不做判断。
+        这只是排序偏好，池子里只剩大任务时仍然会派出去，不会把任务饿死。
+        """
+        items = task.get("items") or []
+        count = len(_open_items(task)) if items else 1
+        limit = peer.get("limit") or {}
+        try:
+            batch = max(0, int(limit.get("batch") or 0))
+        except (TypeError, ValueError):
+            batch = 0
+        fit = 1 if batch and count > batch else 0
+        pressure = 0
+        metrics = peer.get("metrics") or {}
+        if isinstance(metrics, dict):
+            age = now - float(peer.get("metrics_at") or 0)
+            gpu = metrics.get("gpu")
+            if age <= p.PEER_METRICS_TTL and isinstance(gpu, dict):
+                try:
+                    total = float(gpu.get("gpu_total_mb") or 0)
+                    used = float(gpu.get("gpu_used_mb") or 0)
+                    util = float(gpu.get("gpu_util") or 0)
+                except (TypeError, ValueError):
+                    total = used = util = 0
+                if total > 0:
+                    free_ratio = max(0.0, min(1.0, (total - used) / total))
+                    if free_ratio < p.GPU_LOW_FREE_RATIO:
+                        pressure = 2
+                    elif free_ratio < p.GPU_TIGHT_FREE_RATIO:
+                        pressure = 1
+                    if util >= 85:
+                        pressure = max(pressure, 1)
+        # 只有「显存已经很紧」才按条目数升序；偏紧仍保持 FIFO，避免频繁抖动。
+        return (fit, count if pressure >= 2 else 0)
+
     def _take(self, slave: str, name: str, voices, now: float, lease: float):
         """领走一个任务。调用方已持锁；返回 task 或 None。
 
@@ -746,7 +787,7 @@ class MasterHub:
             base = int(queued.get("priority") or 0)
             created = float(queued.get("created") or 0)
             aged = int(max(0.0, now - created) // p.AGING_SECONDS) if p.AGING_SECONDS else 0
-            return -(base + min(100, aged))
+            return (-(base + min(100, aged)), *self._capacity_rank(queued, peer, now))
 
         for ident in sorted(self.order, key=rank):
             task = self.tasks[ident]

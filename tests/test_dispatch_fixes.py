@@ -173,6 +173,72 @@ def test_length_pairing_groups_similar_lengths_when_asked(tmp_path):
     assert second == {1, 3}
 
 
+def test_capacity_prefers_a_task_that_fits_the_peer_batch(tmp_path):
+    hub = MasterHub(tmp_path)
+    big = hub.plan("大", "voice-1", None,
+                   [{"idx": i, "text": f"第{i}段"} for i in range(1, 5)],
+                   chunk=4, job="j-big")["created"][0]
+    small = hub.plan("小", "voice-1", None,
+                     [{"idx": i, "text": f"第{i}段"} for i in range(1, 3)],
+                     chunk=2, job="j-small")["created"][0]
+    hub.set_peer_limit("slave-a", 2)
+
+    run = hub.poll("slave-a", "STUDIO")["run"]
+    assert run["id"] == small, "同优先级下应先派刚好放得进设备批量的任务"
+    assert hub.tasks[big]["state"] == p.QUEUED
+
+
+def test_priority_still_beats_capacity_fit(tmp_path):
+    hub = MasterHub(tmp_path)
+    big_high = hub.plan("大", "voice-1", None,
+                        [{"idx": i, "text": f"第{i}段"} for i in range(1, 5)],
+                        chunk=4, job="j-big", priority=5)["created"][0]
+    small_low = hub.plan("小", "voice-1", None,
+                         [{"idx": i, "text": f"第{i}段"} for i in range(1, 3)],
+                         chunk=2, job="j-small")["created"][0]
+    hub.set_peer_limit("slave-a", 2)
+
+    run = hub.poll("slave-a", "STUDIO")["run"]
+    assert run["id"] == big_high, "容量只是次级排序，不能压过高优先级任务"
+    assert hub.tasks[small_low]["state"] == p.QUEUED
+
+
+def test_gpu_pressure_prefers_a_small_batch(tmp_path):
+    hub = MasterHub(tmp_path)
+    big = hub.plan("大", "voice-1", None,
+                   [{"idx": i, "text": f"第{i}段"} for i in range(1, 5)],
+                   chunk=4, job="j-big")["created"][0]
+    small = hub.plan("小", "voice-1", None,
+                     [{"idx": i, "text": f"第{i}段"} for i in range(1, 3)],
+                     chunk=2, job="j-small")["created"][0]
+    hub.set_peer_limit("slave-a", 8)
+    hub.set_peer_metrics("slave-a", {"gpu": {"gpu_util": 99, "gpu_used_mb": 8000,
+                                             "gpu_total_mb": 8192}})
+
+    run = hub.poll("slave-a", "STUDIO")["run"]
+    assert run["id"] == small, "显存紧张时先派小批，把余量留给正在跑的段"
+    assert hub.tasks[big]["state"] == p.QUEUED
+
+
+def test_stale_gpu_metrics_do_not_change_order(tmp_path):
+    clock = Clock()
+    hub = MasterHub(tmp_path, clock=clock)
+    big = hub.plan("大", "voice-1", None,
+                   [{"idx": i, "text": f"第{i}段"} for i in range(1, 5)],
+                   chunk=4, job="j-big")["created"][0]
+    small = hub.plan("小", "voice-1", None,
+                     [{"idx": i, "text": f"第{i}段"} for i in range(1, 3)],
+                     chunk=2, job="j-small")["created"][0]
+    hub.set_peer_limit("slave-a", 8)
+    hub.set_peer_metrics("slave-a", {"gpu": {"gpu_util": 99, "gpu_used_mb": 8000,
+                                             "gpu_total_mb": 8192}})
+    clock.advance(p.PEER_METRICS_TTL + 1.0)
+
+    run = hub.poll("slave-a", "STUDIO")["run"]
+    assert run["id"] == big, "过期资源快照不应再参与调度"
+    assert hub.tasks[small]["state"] == p.QUEUED
+
+
 def test_cancel_job_takes_a_running_task_away(tmp_path):
     hub = MasterHub(tmp_path)
     ident = _plan(hub, [{"idx": 1, "text": "一"}])["created"][0]
