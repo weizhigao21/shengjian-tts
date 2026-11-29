@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import ssl
 import threading
 import time
 import urllib.error
@@ -37,6 +39,16 @@ TERMINAL = ("done", "failed", "cancelled")
 UPLOAD_RETRIES = 3
 
 
+def configured_runs(runtime) -> int:
+    """从本机 `dispatch.max_runs_per_peer` 读并行批数；读不到就按 1。"""
+    try:
+        value = runtime.manager.config.dispatch_settings()
+        count = int(value.get("max_runs_per_peer") or 1)
+    except Exception:                    # noqa: BLE001 - 配置缺失不该让代理起不来
+        count = 1
+    return max(1, min(p.MAX_RUNS_PER_PEER, count))
+
+
 class AgentError(RuntimeError):
     def __init__(self, message, code=""):
         super().__init__(message)
@@ -46,11 +58,19 @@ class AgentError(RuntimeError):
 class Agent:
     """一台从机的全部调度状态。线程只有一个，UI 通过 `snapshot()` 只读。"""
 
-    def __init__(self, runtime, clock=time.time, interval: float = 2.0, timeout: float = 10.0):
+    def __init__(self, runtime, clock=time.time, interval: float = 2.0, timeout: float = 10.0,
+                 max_runs=None, slot: int = 0, advertise_runs=None, metric_owner=True):
         self.runtime = runtime
         self.clock = clock
         self.interval = float(interval)
         self.timeout = float(timeout)
+        self.max_runs = (configured_runs(runtime) if max_runs is None
+                         else max(1, min(p.MAX_RUNS_PER_PEER, int(max_runs))))
+        self.slot = max(0, int(slot))
+        # 槽 0 的子代理把「这台机器总共能跑几批」报给主端；每个子代理自己仍只
+        # 跑一批。这样主端按总并行数放行，而每个槽又不会重复领活。
+        self.advertise_runs = max(1, int(advertise_runs or self.max_runs))
+        self.metric_owner = bool(metric_owner)
         self.lock = threading.RLock()
         self.state = p.OFF
         self.master = ""
@@ -71,26 +91,35 @@ class Agent:
         # 资源采样：每次 poll 把 CPU/GPU/内存捎给主端——主端的设备卡要显示
         # 每台从机的实时状态，而 poll 本来就 2 秒一次，不用单独的通道。
         from .metrics import MetricsSampler
-        self.metrics = MetricsSampler(clock=clock)
+        self.metrics = MetricsSampler(clock=clock, autostart=False)
         self.epoch = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._children: list[Agent] = []
         self._base = ""
         self._code = ""
         self._name = ""
+        self._ssl = None
         self._resume_checked = False
 
     # -- 生命周期 ----------------------------------------------------------
-    def start(self, host: str, port: int, code: str, name: str = ""):
+    def start(self, host: str, port: int, code: str, name: str = "", token: str | None = None):
         host, code = str(host or "").strip(), str(code or "").strip()
         if not host or not port:
             raise AgentError("要填主电脑的地址和端口，例如 192.168.1.5:9000", "DISPATCH_BAD_REQUEST")
+        if self.max_runs > 1 and self.slot == 0:
+            return self._start_pool(host, port, code, name, token)
         self.stop()
+        scheme = "http"
+        if "://" in host:
+            scheme, host = host.split("://", 1)
+            scheme = "https" if scheme.lower() == "https" else "http"
         with self.lock:
-            self._base = f"http://{host}:{int(port)}"
+            self._base = f"{scheme}://{host}:{int(port)}"
             self._code = code
             self._name = str(name or "")
             self.master = f"{host}:{int(port)}"
+            self._ssl = self._tls_context() if scheme == "https" else None
             self.state = p.CONNECTING
             self.error = ""
             self.hint = ""
@@ -99,14 +128,73 @@ class Agent:
             self.protocol = 0
             self.run = ""
             self.epoch = 0
-            self.token = self._load_identity()
+            self.token = str(token) if token is not None else self._load_identity()
             self._resume_checked = False
             self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="dispatch-agent", daemon=True)
+        self.metrics.start()
+        self._thread = threading.Thread(target=self._run, name=f"dispatch-agent-{self.slot}",
+                                        daemon=True)
         self._thread.start()
         return self.snapshot()
 
+    def _start_pool(self, host, port, code, name, token=None):
+        """一 peer 多单：本机开 N 个子代理，各占一个 slot。
+
+        每个子代理仍是原来的单批循环——领活、执行、上传、commit 都不变；主端
+        按 `(slave, slot)` 只给每个槽一批，并按 `max_runs` 限制总数。这样不必把
+        一个 Agent 的状态机改成并发版，也保留了每个槽各自的断点文件。
+        """
+        self.stop()
+        scheme = "http"
+        raw_host = str(host or "").strip()
+        if "://" in raw_host:
+            scheme, raw_host = raw_host.split("://", 1)
+            scheme = "https" if scheme.lower() == "https" else "http"
+        with self.lock:
+            self._base = f"{scheme}://{raw_host}:{int(port)}"
+            self._code = str(code or "")
+            self._name = str(name or "")
+            self.master = f"{raw_host}:{int(port)}"
+            self._ssl = self._tls_context() if scheme == "https" else None
+            self.state = p.CONNECTING
+            self.error = ""
+            self.hint = ""
+            self.token = str(token) if token is not None else self._load_identity()
+            self._stop = threading.Event()
+        children = []
+        shared = self.token
+        for index in range(self.max_runs):
+            child = Agent(self.runtime, clock=self.clock, interval=self.interval,
+                          timeout=self.timeout, max_runs=1, slot=index,
+                          advertise_runs=self.max_runs, metric_owner=index == 0)
+            child.start(raw_host, int(port), str(code or ""), str(name or ""),
+                        token=shared or None)
+            children.append(child)
+            if index == 0:
+                deadline = time.time() + 5.0
+                while time.time() < deadline and not child.token:
+                    if child.state in (p.AGENT_ERROR, p.OFF):
+                        break
+                    time.sleep(0.05)
+                if child.token:
+                    shared = child.token
+                    with self.lock:
+                        self.token = child.token
+        with self.lock:
+            self._children = children
+            self.state = self._pool_state([item.snapshot() for item in children])
+        return self.snapshot()
+
     def stop(self, wait: float = 3.0):
+        children = list(self._children)
+        if children:
+            for child in children:
+                try:
+                    child.stop(wait)
+                except Exception:              # noqa: BLE001 - 停一个槽不能留下别的
+                    pass
+            with self.lock:
+                self._children = []
         thread = self._thread
         self._stop.set()
         if thread and thread.is_alive() and thread is not threading.current_thread():
@@ -117,7 +205,9 @@ class Agent:
         except Exception:                  # noqa: BLE001
             pass
         with self.lock:
-            if self.state != p.OFF:
+            if self._children:
+                pass
+            if self.state != p.OFF and not children:
                 self._note("已停止等待主电脑")
             self.state = p.OFF
             self.task = None
@@ -130,17 +220,61 @@ class Agent:
         self.events.append({"at": int(self.clock()), "level": level, "text": str(text)})
 
     def snapshot(self) -> dict:
+        children = list(self._children)
+        if children:
+            return self._pool_snapshot(children)
         with self.lock:
             task = self.task
             return {"enabled": self.state != p.OFF, "state": self.state, "master": self.master,
                     "protocol": self.protocol,
+                    "slot": self.slot, "max_runs": self.advertise_runs,
                     "run": ({"id": self.run, "epoch": self.epoch} if self.run else None),
+                    "runs": ([{"id": self.run, "epoch": self.epoch}] if self.run else []),
                     "task": ({"id": task["id"], "title": task["title"], "total": task["total"],
                               "done": self.done} if task else None),
+                    "tasks": ([{"id": task["id"], "title": task["title"], "total": task["total"],
+                                "done": self.done}] if task else []),
                     "received": self.received, "finished": self.finished,
                     "voices": list(self.declared or []),
                     "hint": self.hint,
                     "error": self.error, "events": list(self.events)[-6:]}
+
+    @staticmethod
+    def _pool_state(states) -> str:
+        if any(item.get("state") == p.AGENT_RUNNING for item in states):
+            return p.AGENT_RUNNING
+        if any(item.get("state") == p.AGENT_ERROR for item in states):
+            return p.AGENT_ERROR
+        if any(item.get("state") == p.CONNECTING for item in states):
+            return p.CONNECTING
+        if any(item.get("state") == p.WAITING for item in states):
+            return p.WAITING
+        return p.OFF
+
+    def _pool_snapshot(self, children) -> dict:
+        states = [child.snapshot() for child in children]
+        active = [item for item in states if item.get("run")]
+        events = []
+        for item in states:
+            events.extend(item.get("events") or [])
+        events.sort(key=lambda entry: int(entry.get("at") or 0))
+        return {
+            "enabled": any(item.get("enabled") for item in states),
+            "state": self._pool_state(states),
+            "master": next((item.get("master") for item in states if item.get("master")), ""),
+            "protocol": max((int(item.get("protocol") or 0) for item in states), default=0),
+            "slot": 0, "max_runs": self.max_runs, "slots": len(children),
+            "run": active[0]["run"] if active else None,
+            "runs": [item["run"] for item in active],
+            "task": active[0]["task"] if active else None,
+            "tasks": [item["task"] for item in active if item.get("task")],
+            "received": sum(int(item.get("received") or 0) for item in states),
+            "finished": sum(int(item.get("finished") or 0) for item in states),
+            "voices": next((item.get("voices") for item in states if item.get("voices")), []),
+            "hint": next((item.get("hint") for item in states if item.get("hint")), ""),
+            "error": next((item.get("error") for item in states if item.get("error")), ""),
+            "events": events[-12:],
+        }
 
     # -- 主循环 ------------------------------------------------------------
     def _run(self):
@@ -445,7 +579,8 @@ class Agent:
         """一次请求干三件事：报存活、领新活、给当前这一批续租。"""
         voices = self._voices()
         payload = {"slave": self._slave_id(), "name": self._name,
-                   "protocol": p.PROTOCOL}
+                   "protocol": p.PROTOCOL, "slot": self.slot,
+                   "max_runs": self.advertise_runs}
         if voices is not None:
             payload["voices"] = list(voices)
         if run:
@@ -458,10 +593,11 @@ class Agent:
             payload["loaded"] = bool(self.runtime.warm())
         except Exception:                  # noqa: BLE001 - 冷热标记丢了不影响认领
             pass
-        try:
-            payload["metrics"] = self.metrics.snapshot()
-        except Exception:                  # noqa: BLE001 - 指标丢了不该影响认领
-            pass
+        if self.metric_owner:
+            try:
+                payload["metrics"] = self.metrics.snapshot()
+            except Exception:              # noqa: BLE001 - 指标丢了不该影响认领
+                pass
         answer = self._post("/dispatch/poll", payload) or {}
         self.declared = voices
         # 主端在设备卡上设的「每批 N 条」：随 poll 下发，落到本机批量后端。
@@ -782,20 +918,29 @@ class Agent:
         path = self._identity_path()
         if path is None or not self.token:
             return
+        # 多槽子代理共享同一个 agent.json；直接 write_text 可能互相截断。
+        # 各写各的临时文件再原子替换，读者永远只会看到完整 JSON。
+        temporary = path.with_name(
+            f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"master": self.master, "token": self.token,
-                                        "saved": time.time()}, ensure_ascii=False),
-                            encoding="utf-8")
+            temporary.write_text(json.dumps({"master": self.master, "token": self.token,
+                                             "saved": time.time()}, ensure_ascii=False),
+                                 encoding="utf-8")
+            os.replace(temporary, path)
         except OSError:
-            pass
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     # -- 断点 --------------------------------------------------------------
     def _state_path(self) -> Path | None:
         root = getattr(getattr(self.runtime, "manager", None), "root", None)
         if not root:
             return None
-        return Path(root) / "dispatch" / "agent-state.json"
+        suffix = "" if self.slot == 0 else f"-{self.slot}"
+        return Path(root) / "dispatch" / f"agent-state{suffix}.json"
 
     def _write_state(self, run: dict, job: str, items):
         path = self._state_path()
@@ -803,6 +948,7 @@ class Agent:
             return
         payload = {"master": self.master, "run": str(run.get("id") or ""),
                    "epoch": int(run.get("epoch") or 0), "job": str(job),
+                   "slot": self.slot,
                    "title": run.get("title") or "", "voice": run.get("voice") or "",
                    "overrides": run.get("overrides"), "items": list(items or []),
                    "done": int(self.done or 0), "at": time.time()}
@@ -869,6 +1015,27 @@ class Agent:
     def _url(self, path: str) -> str:
         return f"{self._base}/{self._code}{path}" if self._code else f"{self._base}{path}"
 
+    def _tls_context(self):
+        """HTTPS 客户端上下文。默认用系统信任；自签证书可在从机配置里
+        `handoff.tls_ca` 指定 CA，或 `handoff.tls_insecure` 显式关闭校验（只
+        建议在可信局域网调试时用）。"""
+        root = getattr(getattr(self.runtime, "manager", None), "root", None)
+        section = {}
+        if root:
+            try:
+                raw = json.loads((Path(root) / "config.json").read_text(encoding="utf-8"))
+                value = raw.get("handoff") if isinstance(raw, dict) else None
+                section = value if isinstance(value, dict) else {}
+            except (OSError, ValueError):
+                section = {}
+        if section.get("tls_insecure") is True:
+            return ssl._create_unverified_context()       # noqa: SLF001 - 用户显式选择
+        cafile = str(section.get("tls_ca") or "").strip()
+        try:
+            return ssl.create_default_context(cafile=cafile or None)
+        except (OSError, ssl.SSLError):
+            return ssl.create_default_context()
+
     def _post(self, path: str, payload, headers: dict | None = None) -> dict:
         binary = isinstance(payload, (bytes, bytearray))
         body = bytes(payload) if binary else json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -880,7 +1047,10 @@ class Agent:
             headers={"Content-Type": "application/octet-stream" if binary else "application/json; charset=utf-8",
                      **extra, **(headers or {})})
         # 走系统代理会把 192.168.x.x 的请求送到 Clash 那边去，本机直连。
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        handlers = [urllib.request.ProxyHandler({})]
+        if self._ssl is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=self._ssl))
+        opener = urllib.request.build_opener(*handlers)
         with opener.open(request, timeout=self.timeout) as response:
             raw = response.read()
         return json.loads(raw.decode("utf-8")) if raw else {}

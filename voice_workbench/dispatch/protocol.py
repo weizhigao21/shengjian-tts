@@ -116,6 +116,9 @@ PEER_METRICS_TTL = 30.0
 # 内用这两个阈值做次级排序，不会让低优先级任务越过高优先级任务。
 GPU_LOW_FREE_RATIO = 0.10
 GPU_TIGHT_FREE_RATIO = 0.25
+# 一台从机同时跑几批的上限。再多会让批量后端队列、显存与本地缓存互相争抢，
+# 4 是「强卡并行几个小批」的保守上界；默认仍是 1。
+MAX_RUNS_PER_PEER = 4
 
 # 结果回传的校验头。主端不信任「文件大小差不多」这件事。
 DIGEST_HEADER = "X-Digest"
@@ -229,6 +232,10 @@ def settings(raw=None) -> dict:
         # 上限 8：批量后端的 max_batch_size 到 8 为止，任务再大也只会被拆成多个微批，
         # 却让「一条失败、整批重排」的代价变大。
         "chunk": max(1, min(8, int(_positive(value.get("chunk"), DEFAULT_CHUNK)))),
+        # 一台从机可同时跑几批。默认 1 保持旧行为；同一台强机要并行多个小批时，
+        # 主端与从机都把它调到 2–4，调度器才会按槽位各发一批。
+        "max_runs_per_peer": max(1, min(MAX_RUNS_PER_PEER,
+                                        int(_positive(value.get("max_runs_per_peer"), 1)))),
     }
 
 
@@ -262,6 +269,7 @@ __all__ = [
     "LEASE_SECONDS", "DEFAULT_LEASE", "UPLOAD_GRACE", "DEFAULT_DEADLINE", "MAX_ATTEMPTS",
     "MAX_ATTEMPTS_PER_PEER", "PEER_COOLDOWN", "AGING_SECONDS",
     "PEER_METRICS_TTL", "GPU_LOW_FREE_RATIO", "GPU_TIGHT_FREE_RATIO",
+    "MAX_RUNS_PER_PEER",
     "DIGEST_HEADER", "SLAVE_HEADER", "EPOCH_HEADER", "ITEM_HEADER", "PROTOCOL_HEADER",
     "SPEC_HEADER", "TOKEN_HEADER", "ERRORS", "task_id", "item_key", "spec_digest", "item_id",
     "token_hash", "token_matches", "negotiate", "settings", "error_body",

@@ -18,6 +18,7 @@ import queue
 import re
 import shutil
 import sqlite3
+import ssl
 import sys
 import threading
 import time
@@ -48,14 +49,17 @@ class HandoffError(RuntimeError):
         self.code = code
 
 
-def _opener():
+def _opener(ssl_context=None):
     # A system proxy would make two machines on the same LAN fail to see each other.
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    handlers = [urllib.request.ProxyHandler({})]
+    if ssl_context is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=ssl_context))
+    return urllib.request.build_opener(*handlers)
 
 
-def _get(url, headers=None, timeout=30):
+def _get(url, headers=None, timeout=30, ssl_context=None):
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
-    return _opener().open(request, timeout=timeout)
+    return _opener(ssl_context).open(request, timeout=timeout)
 
 
 class _Connection:
@@ -69,15 +73,23 @@ class _Connection:
     ——那是 keep-alive 的正常结局，重开一条再发一次即可（GET 没有请求体，重发安全）。
     """
 
-    def __init__(self, host, port, timeout=60):
+    def __init__(self, host, port, timeout=60, scheme="http", ssl_context=None):
         self.host, self.port, self.timeout = host, port, timeout
+        self.scheme = "https" if scheme == "https" else "http"
+        self.ssl_context = ssl_context
         self.handle = None
 
     def get(self, path, headers=None):
         for attempt in (1, 2):
             try:
                 if self.handle is None:
-                    self.handle = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+                    factory = (http.client.HTTPSConnection if self.scheme == "https"
+                               else http.client.HTTPConnection)
+                    if self.scheme == "https":
+                        self.handle = factory(self.host, self.port, timeout=self.timeout,
+                                              context=self.ssl_context)
+                    else:
+                        self.handle = factory(self.host, self.port, timeout=self.timeout)
                 self.handle.request("GET", path, headers={"User-Agent": USER_AGENT, **(headers or {})})
                 return self.handle.getresponse()
             except (http.client.HTTPException, OSError):
@@ -103,9 +115,10 @@ def _sha256(path: Path) -> str:
     return hasher.hexdigest()
 
 
-def fetch_manifest(base: str):
+def fetch_manifest(base: str, ssl_context=None):
     try:
-        with _get(base.rstrip("/") + "/manifest.json", {"Accept-Encoding": "gzip"}) as response:
+        with _get(base.rstrip("/") + "/manifest.json", {"Accept-Encoding": "gzip"},
+                  ssl_context=ssl_context) as response:
             raw = response.read()
             if response.headers.get("Content-Encoding") == "gzip":
                 raw = gzip.decompress(raw)
@@ -181,10 +194,12 @@ def _record_rewritten(data_dir, manifest) -> dict:
 
 class Receiver:
     def __init__(self, base: str, data_dir, install_dir, log=None, progress=None,
-                 overall=None, cancelled=None, workers=DEFAULT_WORKERS):
+                 overall=None, cancelled=None, workers=DEFAULT_WORKERS, ssl_context=None):
         self.base = base.rstrip("/")
         parts = urlsplit(self.base)
-        self.host, self.port = parts.hostname or "127.0.0.1", parts.port or 80
+        self.host, self.port = parts.hostname or "127.0.0.1", parts.port or (443 if parts.scheme == "https" else 80)
+        self.scheme = "https" if parts.scheme == "https" else "http"
+        self.ssl_context = ssl_context
         # base 里带着配对码，取文件时它就是这个前缀。
         self.prefix = parts.path.strip("/")
         self.data_dir = Path(data_dir)
@@ -291,7 +306,8 @@ class Receiver:
     def download(self, entry, index, protocol=2, connection=None):
         """取一个文件；返回 False 表示它在主电脑上已经过期，跳过即可。"""
         owned = connection is None
-        connection = connection or _Connection(self.host, self.port)
+        connection = connection or _Connection(self.host, self.port, scheme=self.scheme,
+                                               ssl_context=self.ssl_context)
         try:
             return self._download_with(connection, entry, index, protocol)
         finally:
@@ -453,7 +469,8 @@ class Receiver:
 
         def lane():
             nonlocal skipped_expired
-            connection = _Connection(self.host, self.port)
+            connection = _Connection(self.host, self.port, scheme=self.scheme,
+                                     ssl_context=self.ssl_context)
             try:
                 while self._fatal is None and not (self.cancelled is not None and self.cancelled.is_set()):
                     try:
@@ -748,9 +765,10 @@ def relocate(data_dir, source: str):
 
 def receive(base, data_dir, install_dir, log=None, progress=None, resume=True,
             overall=None, cancelled=None, rewrite=True, on_file=None, protocol=2, on_phase=None,
-            workers=DEFAULT_WORKERS):
-    receiver = Receiver(base, data_dir, install_dir, log, progress, overall, cancelled, workers)
-    manifest = fetch_manifest(base)
+            workers=DEFAULT_WORKERS, ssl_context=None):
+    receiver = Receiver(base, data_dir, install_dir, log, progress, overall, cancelled, workers,
+                        ssl_context=ssl_context)
+    manifest = fetch_manifest(base, ssl_context=ssl_context)
     # 接收会覆盖 config.json；先留一份本机的音色/模板，等新文件落盘后并回去。
     local_config = {}
     try:
@@ -819,19 +837,19 @@ def discover_target(prefer=""):
     return found[0] if found else None
 
 
-def request_access(host, port, token, label="", timeout=5):
-    """通过 HTTP 登记一条接入请求，返回主端当前的态度。
+def request_access(host, port, token, label="", timeout=5, scheme="http", ssl_context=None):
+    """通过 HTTP(S) 登记一条接入请求，返回主端当前的态度。
 
     以前这一步走 UDP（一问一答，丢了就只能等超时）。改成 HTTP 之后，请求在
     主端是一个有状态的对象：可以排队、可以被拒绝、可以过期，从端也能明确
     区分「还没人点」和「被拒了」。
     """
     body = json.dumps({"token": token, "label": label}, ensure_ascii=False).encode("utf-8")
-    request = urllib.request.Request(f"http://{host}:{port}/request", data=body,
+    request = urllib.request.Request(f"{scheme}://{host}:{port}/request", data=body,
                                      headers={"Content-Type": "application/json",
                                               "User-Agent": USER_AGENT}, method="POST")
     try:
-        with _opener().open(request, timeout=timeout) as response:
+        with _opener(ssl_context).open(request, timeout=timeout) as response:
             return json.loads(response.read().decode() or "{}")
     except urllib.error.HTTPError as exc:
         if exc.code == 503:
@@ -842,10 +860,11 @@ def request_access(host, port, token, label="", timeout=5):
         raise HandoffError(f"连不上主电脑：{exc}", "HANDOFF_UNREACHABLE") from exc
 
 
-def access_state(host, port, token, timeout=5):
+def access_state(host, port, token, timeout=5, scheme="http", ssl_context=None):
     """查一次授权结果；批准时顺带带回配对码（只发一次）。"""
     try:
-        with _get(f"http://{host}:{port}/request/{token}", timeout=timeout) as response:
+        with _get(f"{scheme}://{host}:{port}/request/{token}", timeout=timeout,
+                  ssl_context=ssl_context) as response:
             return json.loads(response.read().decode() or "{}")
     except (urllib.error.URLError, OSError, ValueError):
         return {}
@@ -882,7 +901,8 @@ def find_target(host="", deadline_seconds=25, cancelled=None):
         time.sleep(1.0)
 
 
-def wait_pair(host, token, seconds=300, port=0, on_wait=None, cancelled=None):
+def wait_pair(host, token, seconds=300, port=0, on_wait=None, cancelled=None,
+              scheme="http", ssl_context=None):
     """等主电脑点「允许」，返回配对码；拒绝/过期立刻返回空串。
 
     ``on_wait`` 每秒回调一次已等待的秒数，界面靠它显示「已等待 12 秒」，
@@ -896,7 +916,8 @@ def wait_pair(host, token, seconds=300, port=0, on_wait=None, cancelled=None):
         if cancelled is not None and cancelled.is_set():
             return ""
         # 新版本走 HTTP；连不上（例如对端是 0.10.x）就退回 UDP 老路。
-        answer = access_state(host, port, token) if port else {}
+        answer = (access_state(host, port, token, scheme=scheme, ssl_context=ssl_context)
+                  if port else {})
         if not answer:
             answer = ask_pair(host, token)
         state = str(answer.get("state") or "")
@@ -914,12 +935,28 @@ def receive_main(argv=None):
     parser = argparse.ArgumentParser(prog="handoff-receive", description="从同网段的主电脑接收声笺程序与模型")
     parser.add_argument("--host", default="", help="主电脑的局域网地址；留空则自动发现在同网段的声笺")
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--scheme", choices=("http", "https"), default="http",
+                        help="主电脑连接协议；TLS 主端用 https")
+    parser.add_argument("--ca", default="", help="HTTPS 时信任的 CA/证书路径（自签证书用）")
+    parser.add_argument("--insecure", action="store_true", help="HTTPS 不校验证书（仅调试）")
     parser.add_argument("--code", default="", help="配对码；留空则向主电脑申请授权，等对方点「允许」")
     parser.add_argument("--wait", type=int, default=180, help="等待主电脑确认的秒数")
     parser.add_argument("--data-dir", type=Path, default=None, help="目标数据目录，默认与安装版一致")
     parser.add_argument("--install-dir", type=Path, default=None, help="目标程序目录")
     parser.add_argument("--no-resume", action="store_true", help="忽略已存在的文件，全部重收")
     args = parser.parse_args(argv)
+    if "://" in args.host:
+        args.scheme, args.host = args.host.split("://", 1)
+    context = None
+    if args.scheme == "https":
+        if args.insecure:
+            context = ssl._create_unverified_context()       # noqa: SLF001 - 显式调试开关
+        else:
+            try:
+                context = ssl.create_default_context(cafile=args.ca or None)
+            except (OSError, ssl.SSLError) as exc:
+                print(f"CA 证书加载失败：{exc}", file=sys.stderr)
+                return 1
 
     from ..data_paths import default_data_dir
     from ..runtime import frozen, project_root
@@ -935,6 +972,7 @@ def receive_main(argv=None):
               f"{target['files']} 个文件 / {target['bytes'] / 1024 ** 3:.1f} GB", flush=True)
         if not args.code:
             args.code = wait_pair(args.host, target["token"], args.wait, port=args.port,
+                                  scheme=args.scheme, ssl_context=context,
                                   on_wait=lambda seconds: print(f"\r等待主电脑点「允许」… {seconds:.0f}s",
                                                                 end="", flush=True))
             print()
@@ -944,7 +982,7 @@ def receive_main(argv=None):
 
     data_dir = args.data_dir or default_data_dir()
     install_dir = args.install_dir or (project_root() if frozen() else Path.cwd())
-    base = f"http://{args.host}:{args.port}/{args.code}"
+    base = f"{args.scheme}://{args.host}:{args.port}/{args.code}"
 
     def log(text):
         print(text, flush=True)
@@ -960,7 +998,8 @@ def receive_main(argv=None):
         sys.stdout.flush()
 
     try:
-        result = receive(base, data_dir, install_dir, log, progress, resume=not args.no_resume)
+        result = receive(base, data_dir, install_dir, log, progress, resume=not args.no_resume,
+                         ssl_context=context)
     except HandoffError as exc:
         print(f"\n接收失败：{exc}", file=sys.stderr)
         return 1

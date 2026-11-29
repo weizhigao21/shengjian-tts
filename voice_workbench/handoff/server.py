@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import gzip
 import io
+import ipaddress
 import json
 import mimetypes
 import os
 from pathlib import Path
 import socket
 import sqlite3
+import ssl
 import tempfile
 import threading
 import time
@@ -72,6 +74,41 @@ def default_link_port() -> int:
         return max(0, int(raw))
     except ValueError:
         return DEFAULT_LINK_PORT
+
+
+def network_settings(data_dir) -> dict:
+    """读 `config.json` 的 `handoff` 段：绑定地址、来源白名单与可选 TLS。
+
+    默认仍是 `0.0.0.0` + HTTP，保持现有局域网配对流程不变；安装者可以在
+    `handoff.bind` 收窄到某张网卡，用 `handoff.allow_ips` 只放行指定网段，
+    或者同时填 `handoff.tls_cert` / `handoff.tls_key` 把 HTTP 升级为 HTTPS。
+    配置错不该让主端起不来：非法白名单条目会被忽略并在事件里说明。
+    """
+    try:
+        raw = json.loads((Path(data_dir) / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = {}
+    value = raw.get("handoff") if isinstance(raw, dict) else None
+    value = value if isinstance(value, dict) else {}
+    bind = str(value.get("bind") or "0.0.0.0").strip() or "0.0.0.0"
+    allow = value.get("allow_ips")
+    if isinstance(allow, str):
+        allow = [part.strip() for part in allow.replace(",", " ").split() if part.strip()]
+    allow = [str(part).strip() for part in allow] if isinstance(allow, list) else []
+    cert = str(value.get("tls_cert") or "").strip()
+    key = str(value.get("tls_key") or "").strip()
+    return {"bind": bind, "allow_ips": allow, "tls_cert": cert, "tls_key": key}
+
+
+def _ip_networks(entries):
+    """把白名单编译成网络对象；单 IP 也按 /32 或 /128 处理。"""
+    networks, invalid = [], []
+    for entry in entries or []:
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            invalid.append(str(entry))
+    return networks, invalid
 
 
 def _read_json(path):
@@ -189,27 +226,32 @@ def build_program_zip(install_dir, destination: Path, version: str = "") -> Path
             staged.unlink(missing_ok=True)
 
 
-def build_bootstrap_zip(host: str, port: int, code: str, scope: str, manifest: dict) -> bytes:
+def build_bootstrap_zip(host: str, port: int, code: str, scope: str, manifest: dict,
+                        scheme: str = "http") -> bytes:
+    scheme = "https" if scheme == "https" else "http"
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("handoff.json", json.dumps({
-            "schema": 1, "host": host, "port": port, "code": code, "scope": scope,
+            "schema": 1, "host": host, "port": port, "code": code,
+            "scope": scope, "scheme": scheme,
             "version": manifest.get("version", ""), "data_dir": manifest.get("data_dir", ""),
             "install_dir": manifest.get("install_dir", ""),
             "total_bytes": manifest.get("bytes", 0), "files": manifest.get("files", 0),
         }, ensure_ascii=False, indent=2))
-        archive.writestr("开始接收.bat", _launcher_batch(host, port, code))
-        archive.writestr("使用说明.txt", _readme(host, port, code, manifest))
+        archive.writestr("开始接收.bat", _launcher_batch(host, port, code, scheme))
+        archive.writestr("使用说明.txt", _readme(host, port, code, manifest, scheme))
     return buffer.getvalue()
 
 
-def _launcher_batch(host, port, code):
+def _launcher_batch(host, port, code, scheme="http"):
     """cmd + PowerShell only: the target machine has neither Python nor 声笺 yet."""
+    scheme = "https" if scheme == "https" else "http"
     return (
         "@echo off\r\n"
         "chcp 65001 >nul\r\n"
         "title 声笺 · 局域网接收\r\n"
         "cd /d \"%~dp0\"\r\n"
+        f"set \"SCHEME={scheme}\"\r\n"
         f"set \"HOST={host}\"\r\n"
         f"set \"PORT={port}\"\r\n"
         f"set \"CODE={code}\"\r\n"
@@ -219,7 +261,7 @@ def _launcher_batch(host, port, code):
         "if exist \"%SVC%\" goto receive\r\n"
         "echo 正在获取声笺程序（约 70 MB），请稍等...\r\n"
         "powershell -NoProfile -ExecutionPolicy Bypass -Command \"try { "
-        "Invoke-WebRequest -Uri ('http://%HOST%:%PORT%/%CODE%/program.zip') "
+        "Invoke-WebRequest -Uri ('%SCHEME%://%HOST%:%PORT%/%CODE%/program.zip') "
         "-OutFile ($env:ROOT + 'program.zip') -UseBasicParsing; "
         "Expand-Archive -Path ($env:ROOT + 'program.zip') -DestinationPath $env:ROOT -Force; "
         "Remove-Item ($env:ROOT + 'program.zip') -Force } "
@@ -228,11 +270,11 @@ def _launcher_batch(host, port, code):
         ":receive\r\n"
         "echo.\r\n"
         "echo 正在同网段寻找主电脑（主电脑需要停在「设备间复制」页面）...\r\n"
-        "\"%SVC%\" handoff-receive --wait 30\r\n"
+        "\"%SVC%\" handoff-receive --wait 30 --scheme %SCHEME%\r\n"
         "if not errorlevel 1 goto done\r\n"
         "echo.\r\n"
         "echo 自动发现没有成功，改用引导包里的地址继续...\r\n"
-        "\"%SVC%\" handoff-receive --host %HOST% --port %PORT% --code %CODE%\r\n"
+        "\"%SVC%\" handoff-receive --host %HOST% --port %PORT% --code %CODE% --scheme %SCHEME%\r\n"
         "if errorlevel 1 goto fail\r\n"
         ":done\r\n"
         "echo.\r\n"
@@ -248,7 +290,7 @@ def _launcher_batch(host, port, code):
     )
 
 
-def _readme(host, port, code, manifest):
+def _readme(host, port, code, manifest, scheme="http"):
     gb = manifest.get("bytes", 0) / 1024 ** 3
     return (
         "声笺 · 局域网交接\n\n"
@@ -256,10 +298,12 @@ def _readme(host, port, code, manifest):
         "2. 主电脑上的声笺需要保持打开，且停留在「设备间复制」页面。\n"
         "3. 程序会先在同网段自动寻找主电脑。找到后如果窗口提示等待确认，\n"
         "   请在那台电脑的「设备间复制」里点「允许接入」；半分钟没有确认会自动\n"
-        f"   改用本文件里记下的地址 {host}:{port} 继续。\n"
+        f"   改用本文件里记下的地址 {scheme}://{host}:{port} 继续。\n"
         f"4. 会接收约 {gb:.1f} GB 内容，完成后自动启动声笺。\n"
-        "5. 中途断开不影响：已收下的文件会保留，重新双击就从断点继续。\n\n"
-        f"配对码：{code}（自动发现失败时，可手动带到接收命令里）\n"
+        "5. 中途断开不影响：已收下的文件会保留，重新双击就从断点继续。\n"
+        + ("6. 主端使用自签 HTTPS 证书时，接收命令要加 --ca 证书路径；\n"
+           "   调试可临时加 --insecure。\n" if scheme == "https" else "")
+        + f"\n配对码：{code}（自动发现失败时，可手动带到接收命令里）\n"
         f"清单版本：{manifest.get('version') or '未知'}，共 {manifest.get('files', 0)} 个文件\n"
     )
 
@@ -273,6 +317,20 @@ class HandoffState:
         self.install_dir = Path(install_dir) if install_dir else None
         self.version = version
         self.lock = threading.RLock()
+        # 网络边界：绑定地址、来源白名单与可选 TLS。默认值刻意保持兼容，
+        # 但 status 会把「正在明文监听所有网卡」直接报出来，安装者不会在
+        # 不知情的情况下把配对码暴露给整个局域网。
+        self.network = network_settings(self.data_dir)
+        self.bind = self.network["bind"]
+        self.allow_ips = self.network["allow_ips"]
+        self.allow_networks, invalid_allow = _ip_networks(self.allow_ips)
+        self.invalid_allow = invalid_allow
+        self.tls_cert = self.network["tls_cert"]
+        self.tls_key = self.network["tls_key"]
+        self.tls = bool(self.tls_cert and self.tls_key)
+        # 只填证书或只填私钥不是「没配 TLS」——它是配错了。必须报错，
+        # 不能把用户以为的加密连接悄悄降级成明文。
+        self.tls_incomplete = bool(self.tls_cert or self.tls_key) and not self.tls
         # 两件不同的事，两套状态。
         #
         # `link` 是连接：绑端口、发配对码、应答发现。代价是毫秒级，而且它就
@@ -287,6 +345,10 @@ class HandoffState:
         self.phase = "idle"          # 资产：idle | preparing | ready | error
         self.error = ""
         self.warnings = []
+        if self.invalid_allow:
+            self.warnings.append(
+                "handoff.allow_ips 里有无法识别的条目，已忽略："
+                + "、".join(self.invalid_allow[:5]))
         self.scope = "batch"
         self.code = ""
         self.session_id = ""
@@ -332,6 +394,40 @@ class HandoffState:
             return {}
         value = raw.get("dispatch")
         return value if isinstance(value, dict) else {}
+
+    def public_host(self) -> str:
+        """对端应填的地址：绑了具体网卡就用它，绑通配地址才猜局域网 IP。"""
+        if self.bind in ("0.0.0.0", "::", ""):
+            return lan_address()
+        return self.bind
+
+    def allows(self, source) -> bool:
+        """来源 IP 是否在白名单内；没配置白名单时保持旧行为（都放行）。"""
+        if not self.allow_ips:
+            return True
+        try:
+            address = ipaddress.ip_address(str(source or ""))
+        except ValueError:
+            return False
+        return any(address in network for network in self.allow_networks)
+
+    def security(self) -> dict:
+        """给界面/诊断用的网络边界摘要。"""
+        plaintext = not self.tls
+        return {
+            "bind": self.bind,
+            "allow_ips": list(self.allow_ips),
+            "allow_networks": [str(network) for network in self.allow_networks],
+            "invalid_allow_ips": list(self.invalid_allow),
+            "tls": bool(self.tls),
+            "tls_error": ("handoff.tls_cert 与 handoff.tls_key 必须同时配置"
+                          if self.tls_incomplete else ""),
+            "plaintext": plaintext,
+            # 0.0.0.0 + 明文 = 同网段任何人都能先来撞配对码。不是错误，
+            # 但必须是可见的。
+            "warning": ("正在以 HTTP 明文监听所有网卡；只应在可信局域网使用"
+                        if plaintext and self.bind in ("0.0.0.0", "::") else ""),
+        }
 
     def allow_bad_code(self, source, now=None) -> bool:
         """配对码错误计数；返回 False 表示这个来源应直接收到 429。
@@ -413,11 +509,23 @@ class HandoffState:
         fallback = ""
         try:
             server = _make_server(self, port)
+        except (FileNotFoundError, ssl.SSLError) as exc:
+            # TLS 配置错误不该悄悄回落成明文：那会让人以为连接是加密的。
+            with self.lock:
+                self.link, self.link_error = "error", f"TLS 配置无法加载：{exc}"
+            self.note(f"连接开不起来：TLS 配置无法加载（{exc}）", "error")
+            return self.status()
         except OSError as exc:
             # 首选端口被占（别的程序、或者上一个服务还没退干净）：本次回落
             # 随机端口保证能用，但从机记住的地址就失效了——明说，别让人猜。
             fallback = f"{exc}；本次改用随机端口，从机要重新粘一次地址"
-            server = _make_server(self, 0)
+            try:
+                server = _make_server(self, 0)
+            except OSError as retry:
+                with self.lock:
+                    self.link, self.link_error = "error", str(retry)
+                self.note(f"连接开不起来：{retry}", "error")
+                return self.status()
         try:
             port_number = server.server_address[1]
             thread = threading.Thread(target=server.serve_forever, name="handoff-http", daemon=True)
@@ -707,9 +815,11 @@ class HandoffState:
                 "dispatch_protocol": self.hub.protocol,
                 "dispatch_protocol_range": [dispatch.PROTOCOL_MIN, dispatch.PROTOCOL],
                 "hostname": hostname(), "machine_id": machine_id(),
-                "address": lan_address() if listening else "",
+                "address": self.public_host() if listening else "",
                 "addresses": lan_addresses() if listening else [],
-                "url": f"http://{lan_address()}:{self.port}/{self.code}/" if listening else "",
+                "url": (f"{'https' if self.tls else 'http'}://{self.public_host()}:{self.port}/{self.code}/"
+                        if listening else ""),
+                "security": self.security(),
                 "files": manifest.get("files", 0), "bytes": manifest.get("bytes", 0),
                 "groups": manifest.get("groups", {}),
                 "package": self.package.name if self.package else "",
@@ -738,6 +848,7 @@ class HandoffState:
                 # 「198.18.0.1 是什么、为什么不用它」。
                 "excluded": sorted({address for address, _mask in local_networks()} - set(addresses)),
                 "port": self.port, "code": self.code,
+                "security": status["security"],
                 "udp": {"port": DISCOVERY_PORT,
                         "bound": bool(responder and responder.running),
                         "alive": bool(responder and responder.alive),
@@ -803,12 +914,14 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         """两个入口：从端申请接入，以及从机领活/上报/回传音频。"""
+        state = self._state()
+        if not state.allows(self.client_address[0]):
+            return self._deny(403, "这个地址不在主电脑的允许列表里。")
         parsed = urlparse(self.path)
         parts = [unquote(item) for item in parsed.path.split("/") if item]
         if parsed.path.rstrip("/") == "/request":
             return self._request_access()
         if len(parts) >= 3 and parts[1] == "dispatch":
-            state = self._state()
             with state.lock:
                 linked = state.link == "on"
                 code_ok = bool(parts) and parts[0] == state.code
@@ -1001,7 +1114,9 @@ class _Handler(BaseHTTPRequestHandler):
                                   progress=value.get("progress"),
                                   metrics=value.get("metrics"),
                                   phase=str(value.get("phase") or ""),
-                                  loaded=value.get("loaded"))
+                                  loaded=value.get("loaded"),
+                                  slot=value.get("slot"),
+                                  max_runs=value.get("max_runs"))
                 return self._json_body(answer, 200)
             if tail[0] == "run" and len(tail) == 3:
                 run, action = tail[1], tail[2]
@@ -1066,9 +1181,11 @@ class _Handler(BaseHTTPRequestHandler):
         return self.rfile.read(length) if length else b""
 
     def do_GET(self, head=False):
+        state = self._state()
+        if not state.allows(self.client_address[0]):
+            return self._deny(403, "这个地址不在主电脑的允许列表里。")
         parsed = urlparse(self.path)
         parts = [unquote(item) for item in parsed.path.split("/") if item]
-        state = self._state()
         if not parts:
             return self._landing()
         source = self.client_address[0]
@@ -1177,7 +1294,8 @@ class _Handler(BaseHTTPRequestHandler):
         state = self._state()
         with state.lock:
             manifest, code, port = state.manifest, state.code, state.port
-        payload = build_bootstrap_zip(lan_address(), port, code, state.scope, manifest)
+        payload = build_bootstrap_zip(state.public_host(), port, code, state.scope, manifest,
+                                      "https" if state.tls else "http")
         self._send_bytes(payload, "application/zip", head,
                          attachment="%s-引导包.zip" % PACKAGE_NAME)
 
@@ -1285,7 +1403,13 @@ def _make_server(state: HandoffState, port: int):
         daemon_threads = True
         allow_reuse_address = True
 
-    server = Server(("0.0.0.0", port), _Handler)
+    if getattr(state, "tls_incomplete", False):
+        raise ssl.SSLError("handoff.tls_cert 与 handoff.tls_key 必须同时配置")
+    server = Server((getattr(state, "bind", "0.0.0.0"), port), _Handler)
+    if getattr(state, "tls", False):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(state.tls_cert, state.tls_key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
     server.state = state
     return server
 

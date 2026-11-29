@@ -89,17 +89,36 @@ class MetricsSampler:
         self._last_cpu_times = None
         self._last_gpu = 0.0
         self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._loop, name="metrics-sampler", daemon=True)
+        self._thread = threading.Thread(target=self._loop, args=(self._stop,), name="metrics-sampler",
+                                        daemon=True)
         if autostart:
             self._thread.start()
 
-    def stop(self):
-        self._stop.set()
+    def start(self):
+        """启动采样线程；重复调用不会叠加线程。"""
+        if self._thread.is_alive() and not self._stop.is_set():
+            return
+        # 旧线程可能还在 GPU 查询里，不能复用它的事件；给新线程一份新事件，
+        # 旧线程看到自己的停止位后自行退出。
+        self._stop = threading.Event()
+        event = self._stop
+        self._thread = threading.Thread(target=self._loop, args=(event,), name="metrics-sampler",
+                                        daemon=True)
+        self._thread.start()
 
-    def _loop(self):
-        while not self._stop.is_set():
-            self._sample()
-            self._stop.wait(self.INTERVAL)
+    def stop(self, timeout: float = 1.0):
+        self._stop.set()
+        thread = self._thread
+        if thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout)
+
+    def _loop(self, stop):
+        while not stop.is_set():
+            try:
+                self._sample()
+            except Exception:              # noqa: BLE001 - 采样线程不能因一次探测异常退出
+                pass
+            stop.wait(self.INTERVAL)
 
     def _sample(self):
         cpu = ram = None

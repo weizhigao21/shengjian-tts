@@ -3,6 +3,7 @@ import json
 import mmap
 import os
 from pathlib import Path
+import subprocess
 import sys
 import threading
 
@@ -111,7 +112,14 @@ def test_process_launch_failure_releases_aliases_and_log_handle(tmp_path, monkey
     voice = VoiceConfig(**{**kokoro(folder), "id": "kokoro", "name": "test", "python": sys.executable,
                           "engine_executable": sys.executable, "device": "cpu"}).model_dump()
     roots = []
+    caller = threading.get_ident()
+    real_popen = subprocess.Popen
     def fail(command, **kwargs):
+        # Another background worker (engine reader, metrics, updater) may hit
+        # the globally patched Popen while this test runs. Only intercept the
+        # launch this test triggers, and let unrelated threads use the real one.
+        if threading.get_ident() != caller:
+            return real_popen(command, **kwargs)
         roots.append(Path(command[2]).parent)
         raise OSError("missing executable dependency")
     monkeypatch.setattr("voice_workbench.audio_cpp.subprocess.Popen", fail)
@@ -119,7 +127,7 @@ def test_process_launch_failure_releases_aliases_and_log_handle(tmp_path, monkey
     with pytest.raises(OSError, match="missing executable"):
         runner.start(voice, threading.Event())
     assert runner.native_paths is None and runner.log_handle is None
-    assert roots and not roots[0].exists()
+    assert roots and not roots[0].exists(), roots
     assert Path(voice["model_dir"]).is_file()
 
 

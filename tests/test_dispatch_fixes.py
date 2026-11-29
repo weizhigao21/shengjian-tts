@@ -271,6 +271,27 @@ def test_four_item_uploads_survive_parallel_writers(tmp_path):
     assert sorted(answer["index"] for answer in results) == [1, 2, 3, 4]
 
 
+def test_eight_item_uploads_survive_parallel_writers(tmp_path):
+    """P2-4 规模回归：超过 4 路并发时，.part 与回执仍然不能互相踩。"""
+    hub = MasterHub(tmp_path)
+    ident = _plan(hub, [{"idx": i, "text": f"第{i}段"} for i in range(1, 9)],
+                  chunk=8)["created"][0]
+    run = hub.poll("slave-a", "STUDIO")["run"]
+    hub.start("slave-a", run["id"], run["epoch"])
+
+    def send(item):
+        data = wav_bytes(f"eight-{item['idx']}".encode())
+        return hub.upload("slave-a", run["id"], item["id"], run["epoch"], data,
+                          hashlib.sha256(data).hexdigest(), spec=item["spec"])
+
+    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="upload-eight") as pool:
+        results = list(pool.map(send, run["items"]))
+    assert all(answer["ok"] and not answer["duplicate"] for answer in results)
+    assert len(hub.tasks[ident]["received"]) == 8
+    assert hub.tasks[ident]["done"] == 8
+    assert sorted(answer["index"] for answer in results) == list(range(1, 9))
+
+
 def test_expired_run_keeps_upload_grace_for_the_same_epoch(tmp_path):
     """P1-3：租约到期但已有回执时先 ORPHANED；原从机同 epoch 仍可补传。"""
     clock = Clock()

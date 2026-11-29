@@ -33,15 +33,18 @@ import hashlib
 import io
 import os
 import secrets
-import shutil
 import threading
 import time
 import wave
 from collections import deque
 from pathlib import Path
 
+from . import control
+from . import legacy
+from . import maintenance
 from . import protocol as p
 from . import scheduler
+from .model import Task, open_items
 from .store import DispatchStore
 
 # 从机多久没来认领就算走了。v3 的心跳是 2 秒一次，30 秒足够容忍一次卡顿或
@@ -49,28 +52,6 @@ from .store import DispatchStore
 PEER_TTL = 30.0
 # 单条回传的上限。一段 3 秒的 wav 约 1.5 MB，64 MB 已经宽到不可能误伤。
 MAX_ITEM_BYTES = 64 * 1024 * 1024
-
-
-def _public(task: dict) -> dict:
-    """给 v2 从机的视图：不含主端才关心的记账字段（租约、尝试次数）。
-
-    `items[].idx` 是主端 segments 表的真实序号，不是「任务内第几条」：回传要用它
-    找回原片段，用任务内序号会让音频落到同一作品的另一行上。
-    """
-    return {"id": task["id"], "job": task.get("job", ""), "title": task["title"],
-            "voice": task["voice"], "overrides": task["overrides"],
-            "items": [{"idx": item["idx"], "text": item["text"]} for item in _open_items(task)],
-            "total": len(_open_items(task))}
-
-
-def _open_items(task: dict) -> list:
-    """这一批里还没交回的条目。
-
-    已经有回执的不再下发：任务重排时从机只算缺的那一条，不是把 4 条全部重来。
-    任务记录本身仍然记着全部条目——回填与 commit 要靠它核对「到齐了没有」。
-    """
-    received = task.get("received") or {}
-    return [item for item in task["items"] if item.get("id") not in received]
 
 
 class MasterHub:
@@ -88,6 +69,7 @@ class MasterHub:
         self.lease_v3 = float(self.settings["lease_seconds"])
         self.deadline = float(self.settings["deadline"])
         self.upload_grace = float(self.settings["upload_grace"])
+        self.max_runs = int(self.settings["max_runs_per_peer"])
         self.version = str(version or "")
         self.tasks: dict[str, dict] = {}
         self.order: list[str] = []
@@ -191,7 +173,7 @@ class MasterHub:
             self.events.append({"at": int(self.clock()), "level": level, "text": str(text)})
 
     # -- 入池 --------------------------------------------------------------
-    def _item_spec(self, task: dict, item: dict) -> str:
+    def _item_spec(self, task: Task, item: dict) -> str:
         """这一条的 spec。老账本没有存 spec 时按当时的字段重算。
 
         `take` / `fingerprint` 缺省时回退到任务上的值，保证旧记录也能参与查重，
@@ -209,6 +191,7 @@ class MasterHub:
         task["state"] = p.QUEUED
         task["slave"] = ""
         task["slave_name"] = ""
+        task["slot"] = ""
         task["attempts"] = 0
         task["lease_until"] = 0.0
         task["run_state"] = ""
@@ -273,6 +256,7 @@ class MasterHub:
             task["error"] = task.get("error") or "这一条已经按新的参数重新派发"
             task["slave"] = ""
             task["slave_name"] = ""
+            task["slot"] = ""
             task["lease_until"] = 0.0
             task["epoch"] = int(task.get("epoch") or 0) + 1
             task["updated"] = now
@@ -384,7 +368,7 @@ class MasterHub:
                         # v3：批次凭据、逐条回执、起止时间。v2 从机看不见它们。
                         "epoch": 0, "received": {}, "started_at": 0.0, "deadline": 0.0,
                         "run_state": "", "partial": False, "orphaned_at": 0.0,
-                        "peers_tried": [], "failure_by": {},
+                        "peers_tried": [], "failure_by": {}, "slot": "",
                         "adopted_count": 0, "skipped_count": 0, "priority": int(priority or 0),
                         "created": self.clock(), "updated": self.clock()}
                 self.tasks[ident] = task
@@ -397,150 +381,11 @@ class MasterHub:
             self.note(f"派发 {len(created)} 个任务（每段 {chunk} 条文本）")
         return {"created": created, "reused": reused, "retried": retried}
 
-    # -- 租约 --------------------------------------------------------------
-    @staticmethod
-    def _expired_at(task: dict, now: float) -> bool:
-        lease = float(task.get("lease_until") or 0)
-        deadline = float(task.get("deadline") or 0)
-        return bool((lease and lease < now) or (deadline and deadline < now))
-
-    def _apply_expired(self, task: dict, now: float, mode: str, reason: str = ""):
-        """租约/时限到期的三种归宿：关单、等补传、回池子。"""
-        task["updated"] = now
-        task["progress"] = 0
-        task["expire_reason"] = str(reason or "")
-        if mode == "close":
-            task["state"] = p.DONE
-            task["run_state"] = p.COMMITTED
-            task["partial"] = False
-            task["done"] = int(task.get("total") or 0)
-            task["lease_until"] = 0.0
-            task["deadline"] = 0.0
-            task["error"] = ""
-            return
-        if mode == "orphan":
-            # 故意保留 lease_until（已过期）与 slave：原从机回来时还能用同一
-            # epoch 续租；宽限期结束后由下一次 _expire 放回池子。
-            task["run_state"] = p.ORPHANED
-            task["orphaned_at"] = now
-            return
-        task["run_state"] = p.ORPHANED if task.get("received") else p.ABANDONED
-        task["state"] = p.QUEUED
-        task["slave"] = ""
-        task["slave_name"] = ""
-        task["lease_until"] = 0.0
-        task["deadline"] = 0.0
-        task["orphaned_at"] = now
-
-    def _transition_expired(self, task: dict, now: float, mode: str, reason: str = ""):
-        """按账本里的最新状态做条件回收；别的进程刚续过租约就放弃写入。"""
-        ident = task["id"]
-
-        def mutate(fresh):
-            self._apply_expired(fresh, now, mode, reason)
-
-        if self.store.enabled:
-            got = self.store.expire_task(ident, now, mutate)
-            if got is None:
-                fresh = self.store.get(ident)
-                if fresh is not None:
-                    self.tasks[ident] = fresh
-                return None
-            fresh, rev = got
-            self._written[ident] = rev
-            self.tasks[ident] = fresh
-            return fresh
-        self._apply_expired(task, now, mode, reason)
-        self._save(task)
-        return task
-
+    # -- 租约/回收（实现拆到 maintenance.py）-------------------------------
     def _expire(self):
-        now = self.clock()
-        # 「领走很久却没有一点进度」：冷启动占绝大多数（真机 40–70 秒），
-        # 但也可能是引擎卡死。给一条可见的事件，用户不必靠猜。
-        for task in self.tasks.values():
-            if task["state"] != p.RUNNING or task.get("stall_noted"):
-                continue
-            lease = float(task.get("lease_until") or 0)
-            if lease and lease < now:
-                continue                  # 租约已过期：下面的收回流程会说明情况
-            base = float(task.get("progress_at") or task.get("assigned") or task.get("updated") or 0)
-            if not base or now - base < 45 or int(task.get("done") or 0) > 0:
-                continue
-            task["stall_noted"] = True
-            who = task.get("slave_name") or task.get("slave") or "从机"
-            phase = task.get("phase") or ""
-            text = (f"{who} 领走的任务已 {int(now - base)} 秒没有进度（正在加载模型）"
-                    if phase == "loading" else
-                    f"{who} 领走的任务已 {int(now - base)} 秒没有进度，可能卡住了")
-            self.note(text, "warn")
+        maintenance.expire(self)
 
-        for task in list(self.tasks.values()):
-            if task["state"] != p.RUNNING or not self._expired_at(task, now):
-                continue
-            # 条目全都交回了，只是收尾那句话没送到：直接关单。
-            if task["items"] and not _open_items(task):
-                changed = self._transition_expired(task, now, "close")
-                if changed:
-                    self.note(f"任务 {task['id']} 的条目已全部交回，直接关单")
-                continue
-            deadline = float(task.get("deadline") or 0)
-            if deadline and deadline < now:
-                changed = self._transition_expired(task, now, "release", "超过单批时限")
-                if changed:
-                    self.note(f"任务 {task['id']} 超过单批时限，已放回队列", "warn")
-                continue
-            if task.get("received") and self.upload_grace:
-                orphaned_at = float(task.get("orphaned_at") or 0)
-                if not orphaned_at:
-                    changed = self._transition_expired(task, now, "orphan", "租约到期，等待补传")
-                    if changed:
-                        self.note(f"任务 {task['id']} 的租约到期，保留 {int(self.upload_grace)} 秒等待补传", "warn")
-                    continue
-                if now - orphaned_at < self.upload_grace:
-                    continue
-            changed = self._transition_expired(task, now, "release", "租约到期")
-            if changed:
-                self.note(f"任务 {task['id']} 的租约到期，已放回队列", "warn")
-        # 终态任务不再需要按 FIFO 参与挑选；长期运行时 order 不能只增不减。
-        self.order = [ident for ident in self.order
-                      if ident in self.tasks and self.tasks[ident]["state"] in (p.QUEUED, p.RUNNING)]
-        if now - self._gc_at > 3600:
-            self._gc_at = now
-            self.store.prune()
-            self._gc_inbox(now)
-        # 从机关掉窗口后不再来认领。留着它的记录会让主端一直显示「1 台在等」，
-        # 而那边其实早就关掉了。
-        #
-        # 但**登记过的从机不能删**：token 就存在这条记录里，删掉等于每次空闲
-        # 一分钟后都要重新登记。改成标成离线，界面只读在线的（snapshot 过滤）。
-        gone = [key for key, peer in self.peers.items()
-                if now - float(peer.get("seen") or 0) > PEER_TTL]
-        for key in gone:
-            peer = self.peers[key]
-            if peer.get("token_sha256"):
-                peer["online"] = False
-            else:
-                self.peers.pop(key, None)
-
-    def _gc_inbox(self, now: float) -> None:
-        """终态任务超过保留期：收件箱、内存任务与账本行一起回收。
-
-        只删文件不删内存，长跑一周后 `tasks` 仍会按每次派活增长；账本同理。
-        `order` 在调用前已经裁成 queued/running，所以这里删任务不会留下悬空 id。
-        """
-        keep = 7 * 24 * 3600
-        for ident, task in list(self.tasks.items()):
-            if task["state"] not in (p.DONE, p.FAILED, p.CANCELLED):
-                continue
-            stamp = float(task.get("updated") or 0)
-            if not stamp or now - stamp < keep:
-                continue
-            shutil.rmtree(self.inbox / ident, ignore_errors=True)
-            self.tasks.pop(ident, None)
-            self._written.pop(ident, None)
-
-    def _can_do(self, task: dict, voices) -> bool:
+    def _can_do(self, task: Task, voices) -> bool:
         """这台从机能不能做这个任务。
 
         `voices is None` 表示对端是旧版、没有报音色——按老规矩放行，让它自己
@@ -625,6 +470,7 @@ class MasterHub:
                 task["error"] = task.get("error") or "作品已取消"
                 task["slave"] = ""
                 task["slave_name"] = ""
+                task["slot"] = ""
                 task["lease_until"] = 0.0
                 task["deadline"] = 0.0
                 task["epoch"] = int(task.get("epoch") or 0) + 1
@@ -647,6 +493,7 @@ class MasterHub:
             task["error"] = task.get("error") or "任务已取消"
             task["slave"] = ""
             task["slave_name"] = ""
+            task["slot"] = ""
             task["lease_until"] = 0.0
             task["deadline"] = 0.0
             task["epoch"] = int(task.get("epoch") or 0) + 1
@@ -726,20 +573,31 @@ class MasterHub:
             return True
         return False
 
-    def _take(self, slave: str, name: str, voices, now: float, lease: float):
+    def _take(self, slave: str, name: str, voices, now: float, lease: float,
+              slot: str = "", max_runs=None, reuse_active: bool = True):
         """领走一个任务。调用方已持锁；返回 task 或 None。
 
-        v2/v3 共用这一份挑选逻辑：幂等（手上还有活就先还给它）、跳过硬约束
-        （音色不匹配）、尝试次数到顶即判死。
+        v2/v3 共用这一份挑选逻辑：幂等（同一槽位手上还有活就先还给它）、跳过
+        硬约束（音色不匹配）、尝试次数到顶即判死。`slot` 是 v3 从机的执行槽：
+        同一台机器开多个 Agent 子进程时，每个槽只能拿一批；`max_runs` 是这台
+        机器自报、且被主端配置夹紧后的并行上限，默认 1 保持旧行为。
         """
         peer = self._peer(slave, name, voices)
         if float(peer.get("cooldown_until") or 0) > now:
             return None
-        for task in self.tasks.values():
-            if task["state"] == p.RUNNING and task["slave"] == slave:
-                task["slave_name"] = name or task["slave_name"]
-                self._renew(task, now, lease)
-                return task
+        slot = "" if slot is None else str(slot)
+        limit = max(1, min(int(self.max_runs), int(max_runs or 1)))
+        if reuse_active:
+            for task in self.tasks.values():
+                if (task["state"] == p.RUNNING and task["slave"] == slave
+                        and (not slot or str(task.get("slot") or "") == slot)):
+                    task["slave_name"] = name or task["slave_name"]
+                    self._renew(task, now, lease)
+                    return task
+        active = sum(1 for task in self.tasks.values()
+                     if task["state"] == p.RUNNING and task["slave"] == slave)
+        if active >= limit:
+            return None
         # 优先级 + aging：每等满 AGING_SECONDS，有效优先级 +1。高优先级仍先走，
         # 但排队足够久的低优先级任务会追上来，不会被持续的新任务永久插队。
         def rank(key):
@@ -750,7 +608,7 @@ class MasterHub:
             task = self.tasks[ident]
             if task["state"] != p.QUEUED:
                 continue
-            if task["items"] and not _open_items(task):
+            if task["items"] and not open_items(task):
                 # 条目全都交回了，只是收尾的那句话没送到（断网、进程被杀）。
                 # 直接关单；再派一次只会让从机重算已经交过的一切。
                 task["state"] = p.DONE
@@ -785,7 +643,7 @@ class MasterHub:
                 # 以账本为准：在库里的那一份上做「排队中 → 已领走」，一次原子更新。
                 # 另一个进程抢先领走了，这里就拿到 None，去看下一条。
                 taken = self.store.claim(
-                    ident, lambda fresh: self._assign(fresh, slave, name, now, peer, lease))
+                    ident, lambda fresh: self._assign(fresh, slave, name, now, peer, lease, slot))
                 if taken is None:
                     current = self.store.get(ident)
                     if current is not None:
@@ -795,12 +653,12 @@ class MasterHub:
                 self._written[ident] = rev
                 self.tasks[ident] = task
             else:
-                self._assign(task, slave, name, now, peer, lease)
+                self._assign(task, slave, name, now, peer, lease, slot)
             self.note(f"{name or slave} 领走了任务 {task['id']}（第 {task['attempts']} 次）")
             return task
         return None
 
-    def _assign(self, task, slave, name, now, peer, lease):
+    def _assign(self, task: Task, slave, name, now, peer, lease, slot: str = ""):
         """把一条任务交给这台从机。内存路径与账本路径共用同一份写法。
 
         `lease` 由调用方给：v2 是 90 秒（心跳就是上报），v3 是 30 秒（心跳独立）。
@@ -810,6 +668,7 @@ class MasterHub:
         task["state"] = p.RUNNING
         task["slave"] = slave
         task["slave_name"] = name
+        task["slot"] = str(slot or "")
         task["attempts"] = int(task.get("attempts") or 0) + 1
         task["lease_until"] = now + lease
         task["updated"] = now
@@ -834,14 +693,7 @@ class MasterHub:
         peer["next_epoch"] = max(int(peer.get("next_epoch") or 1), task["epoch"] + 1)
 
     def claim(self, slave: str, name: str = "", voices=None) -> dict | None:
-        slave = str(slave or "")
-        if not slave:
-            return None
-        with self.lock:
-            self._sync()
-            self._expire()
-            task = self._take(slave, name, voices, self.clock(), self.lease)
-            return _public(task) if task else None
+        return legacy.claim(self, slave, name, voices)
 
     # -- v3：登记与身份 -----------------------------------------------------
     def enroll(self, slave: str, name: str = "", protocol: int = p.PROTOCOL,
@@ -904,6 +756,7 @@ class MasterHub:
                     task["state"] = p.QUEUED
                     task["slave"] = ""
                     task["slave_name"] = ""
+                    task["slot"] = ""
                     task["lease_until"] = 0.0
                     task["deadline"] = 0.0
                     task["progress"] = 0
@@ -944,39 +797,46 @@ class MasterHub:
             raise ValueError("DISPATCH_STALE_EPOCH")
         return task
 
-    def _run_view(self, task: dict) -> dict:
+    def _run_view(self, task: Task) -> dict:
         """给 v3 从机的视图：批次 + 凭据 + 逐条身份。
 
         不含 attempts / slave / 租约内部值：从机不该按它们做决策，多给只会
         多一处需要两端同步的语义。
         """
         return {"id": task["id"], "epoch": int(task["epoch"]), "state": task["run_state"],
-                "phase": task.get("phase") or "",
+                "phase": task.get("phase") or "", "slot": str(task.get("slot") or ""),
                 "job": task.get("job", ""), "title": task["title"], "voice": task["voice"],
                 "overrides": task["overrides"],
                 "items": [{"id": item["id"], "idx": int(item["idx"]), "text": item["text"],
                            "spec": self._item_spec(task, item)}
-                          for item in _open_items(task)],
-                "total": len(_open_items(task)), "batch": len(_open_items(task)),
+                          for item in open_items(task)],
+                "total": len(open_items(task)), "batch": len(open_items(task)),
                 "deadline": float(task.get("deadline") or 0.0)}
 
     def poll(self, slave: str, name: str = "", voices=None, run: str = "", epoch=0,
              progress=None, protocol: int = p.PROTOCOL, metrics=None,
-             phase: str = "", loaded=None) -> dict:
+             phase: str = "", loaded=None, slot: str = "", max_runs=None) -> dict:
         """v3 的唯一入口：心跳、领活、续租都在这一次请求里。
 
         `run`/`epoch` 指「我手上这一批」；带上它表示续租而不是领新活。
-        `progress` 只用于界面显示（已出几条），不参与任何判定——判定看回执。
+        `slot` 是同一台从机上的执行槽，`max_runs` 是它自报的并行批数；主端用
+        配置 `dispatch.max_runs_per_peer` 再夹一次，默认 1 保持旧行为。
         """
         slave = str(slave or "")
         if not slave:
             raise ValueError("DISPATCH_BAD_REQUEST")
+        slot = "" if slot is None else str(slot)
         with self.lock:
             self._sync()
             self._expire()
             now = self.clock()
             peer = self._peer(slave, name, voices)
             peer["protocol"] = int(protocol)
+            try:
+                reported = int(max_runs or 1)
+            except (TypeError, ValueError):
+                reported = 1
+            peer["max_runs"] = max(1, min(self.max_runs, reported))
             limit = dict(peer.get("limit") or {})
             # 从机随 poll 捎来的资源快照：设备卡显示每台的 CPU/GPU/内存。
             if isinstance(metrics, dict):
@@ -991,11 +851,12 @@ class MasterHub:
             if run:
                 task = self.tasks.get(str(run))
                 if (task is not None and task["slave"] == slave
-                        and task["state"] == p.RUNNING and int(epoch or 0) == int(task["epoch"])):
+                        and task["state"] == p.RUNNING and int(epoch or 0) == int(task["epoch"])
+                        and (not slot or str(task.get("slot") or "") == slot)):
                     task["updated"] = now
                     if progress is not None:
                         try:
-                            fresh = max(0, min(len(_open_items(task)), int(progress)))
+                            fresh = max(0, min(len(open_items(task)), int(progress)))
                         except (TypeError, ValueError):
                             fresh = int(task.get("progress") or 0)
                         if fresh != int(task.get("progress") or 0):
@@ -1020,15 +881,19 @@ class MasterHub:
                 return {"run": None, "lost": True, "lease": self.lease_v3,
                         "limit": limit, "commands": [], "server_time": now,
                         "protocol": p.PROTOCOL, "hint": ""}
-            task = self._take(slave, name, voices, now, self.lease_v3)
+            task = self._take(slave, name, voices, now, self.lease_v3,
+                              slot=slot, max_runs=peer["max_runs"])
             if task is not None:
                 peer["state"] = p.BUSY
                 return {"run": self._run_view(task), "lease": self.lease_v3,
                         "limit": limit,
                         "commands": [], "server_time": now, "protocol": p.PROTOCOL, "hint": ""}
-            peer["state"] = p.IDLE
+            active = any(item["state"] == p.RUNNING and item["slave"] == slave
+                         for item in self.tasks.values())
+            peer["state"] = p.BUSY if active else p.IDLE
             return {"run": None, "lease": self.lease_v3, "limit": limit, "commands": [],
-                    "server_time": now, "protocol": p.PROTOCOL, "hint": self.hint_for(voices)}
+                    "server_time": now, "protocol": p.PROTOCOL,
+                    "hint": "" if active else self.hint_for(voices)}
 
     def start(self, slave: str, run: str, epoch) -> dict:
         with self.lock:
@@ -1200,32 +1065,8 @@ class MasterHub:
                 if peer is not None:
                     peer["failures"] = 0
             else:
-                task["run_state"] = p.COMMITTED
                 task["partial"] = bool(task["received"])
-                task["error"] = str(error or "从机报告失败")
-                task["lease_until"] = 0.0
-                task["deadline"] = 0.0
-                task["progress"] = 0
-                by_peer = task.setdefault("failure_by", {})
-                by_peer[str(slave or "")] = int(by_peer.get(str(slave or "")) or 0) + 1
-                peer = self.peers.get(str(slave or ""))
-                if peer is not None:
-                    failures = int(peer.get("failures") or 0) + 1
-                    if failures >= 3:
-                        peer["failures"] = 0
-                        peer["cooldown_until"] = now + p.PEER_COOLDOWN
-                        self.note(f"{peer.get('name') or slave} 连续 {failures} 次失败，"
-                                  f"冷却 {int(p.PEER_COOLDOWN)} 秒", "warn")
-                    else:
-                        peer["failures"] = failures
-                if task["attempts"] >= p.MAX_ATTEMPTS or len(task.get("peers_tried") or []) >= p.MAX_ATTEMPTS:
-                    task["state"] = p.FAILED
-                else:
-                    task["state"] = p.QUEUED
-                    task["slave"] = ""
-                    task["slave_name"] = ""
-                    task["epoch"] = int(task.get("epoch") or 0) + 1
-                self.note(f"任务 {task['id']} 失败：{task['error']}", "warn")
+                control.mark_failed(self, task, slave, now, error or "从机报告失败")
             produced = [task["received"][ident] for ident in wanted if ident in task["received"]
                         and task["received"][ident].get("seconds") is not None]
             total_seconds = sum(entry["seconds"] for entry in produced)
@@ -1254,98 +1095,16 @@ class MasterHub:
         return {"ok": True, "state": answer.get("state", task["state"]),
                 "received": received, "total": total}
 
-    # -- v2：上报与回传 ----------------------------------------------------
+    # -- v2：上报与回传（实现拆到 legacy.py）------------------------------
     def _owned(self, slave: str, ident: str) -> dict:
-        task = self.tasks.get(ident)
-        if task is None:
-            raise LookupError("DISPATCH_UNKNOWN_TASK")
-        if task["slave"] != slave:
-            raise PermissionError("DISPATCH_NOT_OWNER")
-        return task
+        return legacy.owned(self, slave, ident)
 
-    def report(self, slave: str, ident: str, state: str, done: int = 0, total: int = 0, error: str = "") -> dict:
-        with self.lock:
-            task = self._current(str(slave or ""), str(ident or ""), "DISPATCH_UNKNOWN_TASK")
-            if task["state"] in (p.DONE, p.CANCELLED):
-                return {"ok": True, "state": task["state"]}   # 迟到的上报不该翻案
-            task["done"] = max(0, int(done or 0))
-            if total:
-                task["total"] = int(total)
-            now = self.clock()
-            task["updated"] = now
-            self._renew(task, now, self.lease)
-            if state == p.DONE:
-                task["state"] = p.DONE
-                task["run_state"] = p.COMMITTED
-                task["partial"] = False
-                task["done"] = task["total"]
-                self.note(f"任务 {ident} 完成")
-            elif state == p.FAILED:
-                task["state"] = p.FAILED if task["attempts"] >= p.MAX_ATTEMPTS else p.QUEUED
-                task["run_state"] = p.COMMITTED
-                task["error"] = str(error or "从机报告失败")
-                task["progress"] = 0
-                task["deadline"] = 0.0
-                by_peer = task.setdefault("failure_by", {})
-                by_peer[str(slave or "")] = int(by_peer.get(str(slave or "")) or 0) + 1
-                if task["state"] == p.QUEUED:
-                    task["slave"] = ""
-                    task["slave_name"] = ""
-                    task["epoch"] = int(task.get("epoch") or 0) + 1
-                task["lease_until"] = 0.0
-                self.note(f"任务 {ident} 失败：{task['error']}", "warn")
-            else:
-                task["state"] = p.RUNNING
-                task["run_state"] = p.ACTIVE
-            self._save(task)
-            return {"ok": True, "state": task["state"]}
+    def report(self, slave: str, ident: str, state: str, done: int = 0, total: int = 0,
+               error: str = "") -> dict:
+        return legacy.report(self, slave, ident, state, done, total, error)
 
     def accept_result(self, slave: str, ident: str, index, data: bytes, digest: str) -> dict:
-        """收一段回传的音频。校验不过就拒收——损坏的 wav 进库比缺一段更难查。
-
-        收下只是第一步：还要交回作品。回填放在锁外做，因为它要读 DB、读 wav 头、
-        写目标目录，在池子的锁里做会把别人的认领一起堵住。
-        """
-        payload = bytes(data or b"")
-        actual = hashlib.sha256(payload).hexdigest()
-        if not payload or str(digest or "").lower() != actual:
-            raise ValueError("DISPATCH_DIGEST")
-        with self.lock:
-            task = self._owned(str(slave or ""), ident)
-            try:
-                index = int(index)
-            except (TypeError, ValueError):
-                raise ValueError("DISPATCH_BAD_REQUEST") from None
-            item = next((entry for entry in task["items"] if int(entry["idx"]) == index), None)
-            if item is None:
-                raise ValueError("DISPATCH_BAD_REQUEST")
-            known = task["received"].get(item["id"])
-            if known and known.get("sha256") == actual:
-                self.counters["duplicate"] = self.counters.get("duplicate", 0) + 1
-                return {"ok": True, "index": index, "bytes": known.get("bytes", len(payload)),
-                        "adopted": False, "reason": "", "duplicate": True}
-            folder = self.inbox / ident
-            folder.mkdir(parents=True, exist_ok=True)
-            target = folder / f"{index:04d}.wav"
-            temporary = folder / f".{index:04d}.{os.getpid()}.{time.time_ns()}.part"
-            frames = self._wav_frames(payload)
-            if frames <= 0:
-                raise ValueError("DISPATCH_BAD_AUDIO")
-            temporary.write_bytes(payload)
-            os.replace(temporary, target)
-            task["updated"] = self.clock()
-            task["lease_until"] = self.clock() + self.lease
-            # v2 没有 commit，收到就算数；回执照样记上，v3 的 commit 可以接着用。
-            task["received"][item["id"]] = {"sha256": actual, "bytes": len(payload),
-                                            "at": self.clock(), "index": index}
-            task["done"] = len(task["received"])
-            self.counters["received"] = self.counters.get("received", 0) + 1
-            self.note(f"收回任务 {ident} 的第 {index} 段（{len(payload) / 1024:.0f} KB）")
-            snapshot = dict(task)
-        returned = self._return(snapshot, index, target)
-        return {"ok": True, "index": index, "bytes": len(payload),
-                "adopted": bool(returned.get("adopted")), "reason": str(returned.get("reason") or ""),
-                "duplicate": False}
+        return legacy.accept_result(self, slave, ident, index, data, digest)
 
     def _return(self, task: dict, index: int, path: Path) -> dict:
         """交给主端注入的回填器。它自己出错也不能让从机以为没交上（否则会重传）。"""
@@ -1406,6 +1165,7 @@ class MasterHub:
                                "protocol": int(peer.get("protocol") or 0),
                                "idle": round(max(0.0, self.clock() - float(peer.get("seen") or 0)), 1),
                                "limit": peer.get("limit"),
+                               "max_runs": int(peer.get("max_runs") or 1),
                                "warm": peer.get("warm"),
                                "metrics": peer.get("metrics"),
                                "metrics_age": (round(self.clock() - float(peer.get("metrics_at") or 0), 1)
@@ -1441,6 +1201,7 @@ class MasterHub:
                     task["state"] = p.QUEUED
                     task["slave"] = ""
                     task["slave_name"] = ""
+                    task["slot"] = ""
                     task["lease_until"] = 0.0
                     self._save(task)
 

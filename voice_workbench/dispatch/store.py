@@ -41,7 +41,7 @@ DEFAULTS = {
     "epoch": 0, "received": {}, "started_at": 0.0, "deadline": 0.0,
     "run_state": "", "partial": False, "orphaned_at": 0.0,
     "peers_tried": [], "failure_by": {}, "adopted_count": 0, "skipped_count": 0,
-    "priority": 0,
+    "priority": 0, "slot": "",
     "created": 0.0, "updated": 0.0,
 }
 

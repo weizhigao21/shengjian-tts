@@ -86,6 +86,47 @@ def test_receipts_survive_so_a_batch_can_finish_after_restart(tmp_path):
     assert answer["state"] == p.DONE and answer["received"] == 2
 
 
+def test_returned_counts_and_throughput_survive_a_restart(tmp_path):
+    """P1-5：adopted/skipped 与 throughput 不能只活在进程内。"""
+    import hashlib
+
+    first = MasterHub(tmp_path, on_result=lambda task, index, path: {"adopted": False,
+                                                                    "reason": "test"})
+    plan(first, texts=("一", "二"), chunk=2)
+    run = first.poll("slave-a", "STUDIO", None)["run"]
+    first.start("slave-a", run["id"], run["epoch"])
+    for item in run["items"]:
+        data = wav_bytes(str(item["idx"]).encode("utf-8"))
+        first.upload("slave-a", run["id"], item["id"], run["epoch"], data,
+                     hashlib.sha256(data).hexdigest(), spec=item["spec"])
+    first.commit("slave-a", run["id"], run["epoch"],
+                 [{"id": item["id"], "seconds": 1.2} for item in run["items"]], "ok", "")
+    before = first.snapshot()
+    assert before["returned"] == {"adopted": 0, "skipped": 2}
+    assert before["throughput"] and before["throughput"]["items"] == 2
+    first.store.close()
+
+    second = MasterHub(tmp_path)
+    after = second.snapshot()
+    assert after["returned"] == {"adopted": 0, "skipped": 2}
+    assert after["throughput"] and after["throughput"]["items"] == 2
+
+
+def test_many_terminal_tasks_do_not_pollute_the_fifo_order(tmp_path):
+    """长跑：终态任务退场后，order 不能仍按每次派活线性增长。"""
+    hub = MasterHub(tmp_path)
+    created = hub.plan("批量", "voice-1", None, [f"第{i}段" for i in range(300)],
+                       chunk=1)["created"]
+    for ident in created:
+        task = hub.tasks[ident]
+        task["state"] = p.DONE
+        task["updated"] = hub.clock()
+        hub.store.save_task(task)
+    snapshot = hub.snapshot()
+    assert snapshot["counts"][p.DONE] == 300
+    assert hub.order == []
+
+
 def test_prune_drops_only_old_finished_tasks(tmp_path):
     hub = MasterHub(tmp_path)
     done_id = plan(hub, texts=("完成",), job="j1")["created"][0]
