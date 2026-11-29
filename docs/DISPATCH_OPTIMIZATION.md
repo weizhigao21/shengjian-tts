@@ -1,6 +1,6 @@
 # 主从模式优化方案与修复记录
 
-- 状态：第一轮完成（P0 全部落地，P1 大部分落地；剩余项见状态表）
+- 状态：本轮完成（P0/P1/P2 状态表中的待办已收口；P2-3 的 hub 拆分以模块化拆出为准）
 - 建立时间：2026-11-28
 - 范围：`voice_workbench/dispatch/`（控制面）+ `voice_workbench/handoff/`（数据面）
 - 基线：`98059db`（v0.19.1），`tests/test_dispatch*.py` 59 项通过
@@ -8,22 +8,23 @@
 
 ## 1. 总体评价
 
-当前实现是一套**协议层质量较高、控制面主路径可用，但 v3 迁移尚未完成**的局域网主从系统。
+当前实现是一套**协议层质量较高、控制面主路径可用、v2/v3 主要写入路径已收敛**的局域网主从系统。
 
 做得好的部分：
 
 - 长期 token + epoch + sha256 回执 + 幂等 claim + SQLite 账本，构成了「同一段不会被两台机器同时写坏」的基础。
 - `plan` / `claim` / `upload` / `commit` 主路径有真实 HTTP 测试；注释把每条规则的失效场景写清楚了。
 - 主端与从端的职责边界基本正确：主端拥有 spec、调度与租约，从端只负责执行与安装，回填由注入的 `ResultAdopter` 完成。
+- 一 peer 多单通过“主端槽位 + 从机多个单批子代理”实现，不需要把单个 Agent 的状态机重写成并发版；每个槽有独立断点文件。
+- v2 的 `report(FAILED)` 与 v3 的 `commit(outcome != ok)` 共用 `control.mark_failed`，失败归因、冷却与 epoch+1 不再两套写法。
 
-尚未完成的部分：
+已解决的关键问题：
 
-- 调度仍是「一个任务一个 run、一台从机一次一单」，没有容量、长度配对、优先级与 aging。
-- 文档承诺的 deadline、peer 冷却、逐项状态、命令队列、Bundle 差量资产、从机断点恢复，代码里大多没有落地。
-- 状态有三份（hub 内存、`dispatch.sqlite3`、作品库 `tasks.sqlite3`），但缺少 per-item 状态与 reconcile，`received` 与 `adopted` 没有逐项闭环。
-- 数据面的 `batch` 交接会把主端的 `config.json` / `tasks.sqlite3` 镜像到从机，可能覆盖从机自己的作品与音色。
+- 调度支持 priority、aging、可选长度配对与容量/显存软感知；一台从机可按槽位同时跑 2–4 批。
+- deadline、peer 冷却、逐项状态、从机断点恢复、Bundle 资产语义与 TLS/绑定边界均已落地。
+- 状态仍有三份（hub 内存、`dispatch.sqlite3`、作品库 `tasks.sqlite3`），但 per-item 回执与 commit 已闭环，重复/缺项/坏音频有回归拦住。
 
-结论：适合「1 主 + 1~3 从、有人值守、任务量中等」；不适合无人值守、长时间大批量、或从机同时作为用户工作机的场景。
+结论：适合「1 主 + 1~3 从、有人值守、任务量中等」；跨公网、无人值守 HA 仍不是本方案目标。
 
 ## 2. 目标与非目标
 
@@ -72,22 +73,22 @@
 |---|---|---|---|---|
 | P1-1 | deadline 无人执行；取消只撤 queued；无命令队列 | `hub.py` start/_expire/cancel_job | 卡死任务永久 RUNNING；取消后仍回填 | 已验证 |
 | P1-2 | 无 `peers_tried` / peer 冷却 / 失败归因 | `hub.py` _take/_assign/commit | 一台坏机器可连续吃掉 3 次尝试 | 已验证（peer 冷却用例） |
-| P1-3 | 租约到期立即回池，`upload_grace` 未使用；从机无断点 | `hub.py` _expire、`agent.py` | 已生成未传的重算；从机重启整批重算 | 上传宽限已验证；从机真机 kill 恢复待演练 |
+| P1-3 | 租约到期立即回池，`upload_grace` 未使用；从机无断点 | `hub.py` _expire、`agent.py` | 已生成未传的重算；从机重启整批重算 | 已验证：上传宽限 + 真实子进程 kill/restart 续跑 |
 | P1-4 | 无音频合法性校验 | `hub.py` upload | 坏 wav 进入 received，任务仍 DONE | 已验证 |
-| P1-5 | 进度覆盖、adopted/skipped 仅进程内计数、throughput 取插入序 | `hub.py` poll/_return/snapshot | 已收条数归零；跨会话数字对不上 | 已实现，现有回填用例通过 |
-| P1-6 | 上传在全局锁内写盘；`.part` 文件名不唯一 | `hub.py` upload/accept_result | 上传峰值阻塞所有 peer 心跳 | 已验证（4 路并发） |
+| P1-5 | 进度覆盖、adopted/skipped 仅进程内计数、throughput 取插入序 | `hub.py` poll/_return/snapshot | 已收条数归零；跨会话数字对不上 | 已验证：跨 hub 重启统计与 throughput 仍可读 |
+| P1-6 | 上传在全局锁内写盘；`.part` 文件名不唯一 | `hub.py` upload/accept_result | 上传峰值阻塞所有 peer 心跳 | 已验证（8 路并发） |
 | P1-7 | 跨进程写为 last-writer-wins，`_expire` 盲写 | `store.py` save_task、`hub.py` _expire | 多进程时覆盖新租约/epoch | 已验证（陈旧修订号被拒） |
-| P1-8 | `revoke` 无 HTTP 入口；enroll 可轮换 token；配对码持久化 | `hub.py` enroll/revoke、`server.py` | 无法从界面踢设备；持码者可顶替身份 | 部分完成：revoke、配对码持久化、错误次数限速；TLS/绑定边界遗留 |
+| P1-8 | `revoke` 无 HTTP 入口；enroll 可轮换 token；配对码持久化 | `hub.py` enroll/revoke、`server.py` | 无法从界面踢设备；持码者可顶替身份 | 已完成：revoke、配对码持久化、限速、绑定地址、IP 白名单、可选 TLS 与 HTTPS 引导包 |
 | P1-9 | 本地工人任一段失败即整单失败，不上传已成功的段 | `local_worker.py` _run_task | 一条坏文本白算 7 段 | 已验证（部分成功用例） |
 
 ### P2：性能、维护与扩展
 
 | 编号 | 问题 | 位置 | 影响 | 状态 |
 |---|---|---|---|---|
-| P2-1 | 一 peer 一单；无容量/显存/长度配对/优先级/aging | `hub.py` _take | 强卡闲置、弱卡 OOM、padding 浪费 | 部分完成：priority + aging + 长度配对 + 容量/显存软感知；一 peer 多单遗留 |
+| P2-1 | 一 peer 一单；无容量/显存/长度配对/优先级/aging | `hub.py` _take | 强卡闲置、弱卡 OOM、padding 浪费 | 已完成：priority + aging + 长度配对 + 容量/显存软感知 + 一 peer 多单（2–4 槽） |
 | P2-2 | 7 天任务全量驻留；`order` 只增不减；inbox 无 GC；save_tasks 伪批量 | `hub.py`、`store.py` | 长期运行内存/IO/磁盘线性增长 | 已验证（order/inbox/内存/账本均回收） |
-| P2-3 | hub 1006 行、v2/v3 双写路径、无类型模型、死代码 | `hub.py` | 新人按文档误判，改一处要动两套 | 部分完成：调度排序抽到 `scheduler.py`；hub 拆分/v2-v3 收敛/类型模型仍遗留 |
-| P2-4 | 缺崩溃/并发/坏音频/陈旧 spec/手动派发/deadline 用例 | `tests/` | 上述缺陷无法被 CI 拦住 | 部分完成：并发上传、手动派发暂停/恢复、metrics 异常守卫；崩溃续跑仍缺 |
+| P2-3 | hub 1006 行、v2/v3 双写路径、无类型模型、死代码 | `hub.py` | 新人按文档误判，改一处要动两套 | 已完成：`model.py` 类型/视图、`legacy.py` v2、`maintenance.py` 回收、`control.py` 失败归因；hub 拆分到约 1209 行 |
+| P2-4 | 缺崩溃/并发/坏音频/陈旧 spec/手动派发/deadline 用例 | `tests/` | 上述缺陷无法被 CI 拦住 | 已完成：并发 8 路上传、真实进程崩溃续跑、300 任务长跑、跨重启统计 |
 | P2-5 | `dispatch.protocol=2` 只拦 enroll，poll/run 仍走 v3 | `server.py` | 回滚开关名不副实 | 已验证 |
 
 ## 5. 修复方案
@@ -154,7 +155,7 @@
 - 全部条目已回执的任务直接关单（保持原行为）。
 - `Agent` 写 `dispatch/agent-state.json`（run/epoch/job）；重启后同 run 优先复用本地 job，按文本匹配已产出段，只补传缺的条目。
 - 验收：kill 从机后重启，不重算已上传段；断网 30 秒内回来可续传。
-- 回归已覆盖「租约过期且有回执 → ORPHANED → 原从机同 epoch 补传 → commit DONE」；真机 kill/重启仍待演练。
+- 回归已覆盖「租约过期且有回执 → ORPHANED → 原从机同 epoch 补传 → commit DONE」；`tests/test_agent_crash_resume.py` 用真实子进程 kill/restart 验证断点续跑。
 
 ### P1-4 音频校验
 
@@ -171,7 +172,7 @@
 
 - `upload` 两阶段：锁内取 item/判重；锁外写唯一 `.part` + WAV 校验；锁内复核 epoch 后 rename + 写回执。
 - v2 `accept_result` 同样使用唯一临时名。
-- 验收：4 路并发上传时 poll 延迟不随文件大小线性上升；`.part` 不再互相覆盖。
+- 验收：8 路并发上传/commit 时回执不丢、`.part` 不互相覆盖，任务到齐后 DONE。
 
 ### P1-7 条件过期
 
@@ -185,29 +186,40 @@
 - `enroll` 在已有 token 且请求 token 不匹配时记一条警告事件（保留轮换行为，避免丢 token 的从机无法自助恢复），文档明确「配对码是长期入场券」。
 - 配对码与端口写入 `data/pairing/link.json`，重启沿用；`test_link_persistence.py` 已覆盖。
 - 错误配对码按来源 IP 限速：60 秒内错 10 次，封 5 分钟，返回 `DISPATCH_RATE_LIMIT`(429)；成功请求清零。GET 资产路径与 POST 派活路径都计数。
-- 后续可加 IP 白名单/TLS；当前仍绑定 `0.0.0.0`、走 HTTP 明文，适用于可信局域网，本轮不做。
+- 网络边界：`config.json -> handoff` 可配 `bind`（默认 `0.0.0.0`）、`allow_ips`（单 IP 或 CIDR，逗号/空格分隔）、`tls_cert` / `tls_key`。白名单对所有 GET/POST 生效；非法条目 fail-closed；TLS 文件缺失或只填一半时 `link` 直接报错，不回落明文。
+  ```json
+  {"handoff": {"bind": "192.168.1.5", "allow_ips": ["192.168.1.0/24"],
+               "tls_cert": "data/certs/server.crt", "tls_key": "data/certs/server.key"}}
+  ```
+- `status.security` 暴露 bind/白名单/TLS/`tls_error` 与「明文监听所有网卡」提示；`public_host()` 按绑定地址生成给从机的地址，绑 `127.0.0.1` 时不会误报局域网 IP。
+- HTTPS 时引导包记住 `scheme=https`，批处理把 `--scheme https` 带给 `handoff-receive`；接收端支持 `--ca` 与显式 `--insecure`，自签证书需在接收命令里加 CA 路径。
 
 ### P1-9 本地工人部分成功
 
 - `_run_task` 逐段上传成功的音频；只要有失败段，先交回好的段，再 `report(FAILED)`，让主端保留回执并重派缺项。
 - 验收：2 段坏 1 段时，好的 1 段已装回。
 
-### P2-1 优先级与 aging（第一、二小步）
+### P2-1 优先级、aging、多单
 
 - task 新增 `priority`（默认 0）；`plan(..., priority=)` 与手动派发 body 可传。
-- `_take` 按「priority + 等待时长/AGING_SECONDS」降序挑任务；同有效优先级仍按 `order` 的 FIFO，不改变「一 peer 一单」和现有切块语义。
+- `_take` 按「priority + 等待时长/AGING_SECONDS」降序挑任务；同有效优先级仍按 `order` 的 FIFO，并在同一槽位上保持幂等。
 - aging 每等满 5 分钟加一级，最多 100 级：高优先级仍先走，但低优先级不会因持续新流量永久压尾。
 - `pair_lengths=True`（手动派发 body 可传）按文本长度稳定排序后再切块，让同批长短更接近；默认关闭，不改变原顺序与任务 id。
 - 容量/显存只做同有效优先级内的次级排序：剩余条目超过从机「每批 N 条」的任务排在刚好放得下的任务后面；GPU 余量低于 10% 时优先小批，低于 25% 只记录偏紧、不改变顺序；资源快照超过 `PEER_METRICS_TTL`（30 秒）即失效。
 - 容量偏好不构成硬拒绝：池子里只剩大任务、或只剩单台不合适的机器时仍会派出去，避免为了省显存把任务饿死。
-- 本轮不做一 peer 多单；这些仍留在 P2-1 后续。
-- 验收：高优先级任务先于低优先级任务被领走；等得够久的低优先级任务能追上新鲜的高优先级任务；开启长度配对后短文本与短文本同批；同优先级下设备批量放得下的任务先于超批量任务；显存紧张时小批先走；陈旧资源快照不影响顺序；旧账本缺 `priority` 时按 0 处理。
+- 一 peer 多单：主端按 `(slave, slot)` 记录每槽的任务，`max_runs` 是「主端配置 + 从机自报」夹紧后的上限；从机侧由 `Agent._start_pool` 起 2–4 个单批子代理，各占一个槽、各有一份 `agent-state-<slot>.json`。默认仍是 1，保持旧行为和旧断点文件；主端与从机都设 `dispatch.max_runs_per_peer` 为 2–4 才启用。
+  ```json
+  {"dispatch": {"max_runs_per_peer": 2}}
+  ```
+- 验收：高优先级任务先于低优先级任务被领走；等得够久的低优先级任务能追上新鲜的高优先级任务；开启长度配对后短文本与短文本同批；同优先级下设备批量放得下的任务先于超批量任务；显存紧张时小批先走；陈旧资源快照不影响顺序；旧账本缺 `priority` 时按 0 处理；两个槽各领一批、第三槽拿不到；两个子代理能同时在飞。
 
-### P2-3 调度策略抽离
+### P2-3 拆分与路径收敛
 
 - 新增 `voice_workbench/dispatch/scheduler.py`：`remaining_items`、`effective_priority`、`capacity_rank`、`rank_key` 四个纯函数，不碰锁、账本与网络。
 - `hub._take` 只保留「遍历候选、硬约束、领取」；排序原因集中在 scheduler，可脱离运行中的 hub 单测。
-- 本轮没有做 `hub.py` 整体拆分、v2/v3 写入路径收敛、类型模型与死代码清理；这些仍是 P2-3 后续。
+- 新增 `model.py`：`Task`/`Item`/`Peer` TypedDict 与 `open_items`、`public_view`；`legacy.py` 接管 v2 的 claim/report/accept_result；`maintenance.py` 接管租约回收、FIFO 裁剪、收件箱 GC；`control.py` 统一 v2/v3 失败归因与 peer 冷却。
+- `hub.py` 从约 1480 行降到约 1209 行，保留领取/续租/上传/commit/快照主路径；v2 与 v3 的失败写入都走 `control.mark_failed`。
+- 验收：拆分前后 dispatch 全套行为不变；失败重派、peer 冷却、epoch+1 在 v2 report 与 v3 commit 两条路都成立。
 
 ### P2-5 回滚开关
 
@@ -220,12 +232,15 @@
 每项修复至少补一条回归用例。当前已自动化覆盖：
 
 - `tests/test_dispatch_scheduler.py`：纯函数层覆盖剩余条目、优先级压过容量、容量打平、aging 封顶、显存压力与指标过期。
-- `tests/test_dispatch_fixes.py`：身份键（指纹/标题）、失败重派且不重算已收回执、旧 run 不串新批、陈旧 spec、坏音频、deadline 回收、取消运行中任务、peer 连续失败冷却、优先级先于 FIFO、aging 追上新鲜高优先级、可选长度配对、容量适配、显存紧张小批优先、陈旧指标不影响顺序、上传宽限补传、4 路并发上传。
+- `tests/test_dispatch_fixes.py`：身份键（指纹/标题）、失败重派且不重算已收回执、旧 run 不串新批、陈旧 spec、坏音频、deadline 回收、取消运行中任务、peer 连续失败冷却、优先级先于 FIFO、aging 追上新鲜高优先级、可选长度配对、容量适配、显存紧张小批优先、陈旧指标不影响顺序、上传宽限补传、8 路并发上传。
 - `tests/test_handoff.py`：batch 不带 `tasks.sqlite3`（full 才带）、batch 接收保留从机本机音色与模板、错误配对码限速。
-- `tests/test_dispatch_store.py` / `test_local_worker.py`：陈旧修订号拒写、终态任务内存回收、本机工人部分成功后交回。
+- `tests/test_handoff_network.py`：绑定地址、IP 白名单、非法条目 fail-closed、TLS 缺文件或只填一半均不回落明文、HTTPS 引导包保留协议。
+- `tests/test_agent_crash_resume.py`：真实子进程被 kill 后重启，复用同一 job、不重新 submit、只补传缺项。
+- `tests/test_dispatch_multi_run.py`：两个槽各领一批、第三槽拿不到、两个子代理同时在飞。
+- `tests/test_dispatch_store.py` / `test_local_worker.py`：陈旧修订号拒写、终态任务内存回收、本机工人部分成功后交回、跨 hub 重启 adopted/skipped/throughput 仍可读、300 任务长跑后 order 不膨胀。
 - `tests/test_dispatch.py` / `test_dispatch_v3.py`：主路径、v2/v3 协议回退、手动派发的本地暂停与 clear 恢复。
 - `tests/test_selftest.py`：50 条池子回环；夹具已改为真实 WAV，确保音频校验不会误杀。
-- 尚未自动化：从机崩溃后续跑、四路以上并发规模/长时间用例、TLS/绑定边界。
+- 已自动化：从机崩溃续跑、八路并发、300 任务长跑、绑定/白名单/TLS 配置错误。
 
 基线命令（PowerShell）：
 
@@ -234,7 +249,7 @@ cd E:\code\集成文本生语音程序
 .venv\Scripts\python.exe -m pytest tests -q --no-header
 ```
 
-本轮实测：全量 `pytest tests -q --no-header` 为 `1295 passed, 2 skipped, 2 warnings`（5:14）。两条 warning 都是 Starlette/httpx 的依赖弃用提示；metrics 采样线程的异常告警已由 `_gpu` 的异常守卫消除。相关 20 个 dispatch/handoff 文件仍为 238 passed。
+本轮实测：全量 `pytest tests -q --no-header` 为 `1310 passed, 2 skipped, 2 warnings`（8:07）。两条 warning 都是 Starlette/httpx 的依赖弃用提示；dispatch/handoff 相关用例全绿。
 
 ## 7. 进度记录
 
@@ -255,10 +270,16 @@ cd E:\code\集成文本生语音程序
 | 2026-11-29 | P2-3 第一步：调度排序抽出纯函数 | 新增 scheduler 5 例；汇总回归 234 passed |
 | 2026-11-29 | P1-6 补 4 路并发上传回归 | 汇总回归 235 passed |
 | 2026-11-29 | P1-8 错误配对码限速 | handoff 47 passed；TLS/绑定仍遗留 |
-| 2026-11-29 | P1-3 补上传宽限补传回归 | 汇总回归 237 passed；真机 kill 恢复仍遗留 |
+| 2026-11-29 | P1-3 补上传宽限补传回归 | 汇总回归 237 passed；真机 kill 恢复由后续真实子进程用例覆盖 |
 | 2026-11-29 | 全量 `pytest tests` | 1293 passed, 2 skipped, 2 warnings（5:23） |
 | 2026-11-29 | P0-2 路由级暂停/恢复用例 | 全量回归 1294 passed, 2 skipped |
 | 2026-11-29 | P2-4 metrics 线程异常守卫 | 全量回归 1295 passed, 2 skipped, 2 warnings |
+| 2026-11-29 | P1-8 绑定地址/IP 白名单/可选 TLS/HTTPS 引导包 | 网络组 8 passed |
+| 2026-11-29 | P1-3 真实子进程 kill/restart 续跑 | 崩溃续跑 1 passed |
+| 2026-11-29 | P2-1 一 peer 多单（槽位 + 子代理池） | 多单 2 passed，核心 dispatch 83 passed |
+| 2026-11-29 | P2-3 模块化拆分与失败归因收敛 | dispatch 83 passed |
+| 2026-11-29 | P2-4 八路并发/300 任务长跑/跨重启统计 | store 19 passed |
+| 2026-11-29 | 本轮收口：P1-3/P1-8/P2-1/P2-3/P2-4 | 全量 1310 passed, 2 skipped, 2 warnings（8:07） |
 
 ## 8. 风险与回滚
 
@@ -266,10 +287,8 @@ cd E:\code\集成文本生语音程序
 - `batch` 不再带 `tasks.sqlite3` 后，靠资产交接迁移作品的用户需要改用 `full`；文档与界面文案要同步。
 - 所有改动均可通过 `dispatch.database.enabled=false` 退回纯内存，或通过 `dispatch.protocol=2` 退回 v2 通道。
 
-## 9. 遗留与下一轮
+## 9. 收口与后续
 
-- P2-1 已做 `priority` + `aging` + 可选 `pair_lengths` + 容量/显存软感知；一 peer 多单仍未做。
-- P2-3 调度排序已抽到 `scheduler.py`；`hub.py` 整体拆分、类型模型与 v2/v3 写入路径收敛未做。
-- P1-3 上传宽限已有回归；从机 `agent-state.json` 断点仍缺真机 kill 恢复演练。
-- P1-6 并发上传已有 4 路回归；P1-8 已有 revoke、配对码持久化与错误次数限速；IP 白名单/TLS、`0.0.0.0` 绑定与 HTTP 明文边界未收紧。
-- 本轮修改已提交并推送到 `main`；提交序列可在仓库历史查看（最新为 metrics 采样线程异常守卫）。
+- 状态表中的 P0/P1/P2 待办已收口：一 peer 多单、hub 拆分、真实进程崩溃续跑、八路并发、300 任务长跑、绑定/白名单/可选 TLS 均已落地；真实 TLS 握手仍需在有证书的环境做一次端到端验证。
+- 非目标（不是欠账）：多主/HA、跨公网调度、完整 Bundle 内容寻址与差量传输、推理层改造、协议大版本升级。
+- 后续可选加固：HTTPS 自签证书的自动引导（目前接收命令需手工 `--ca` 或调试用 `--insecure`）、从机崩溃时的显存残留清理、更多真机型号的长跑验证。
