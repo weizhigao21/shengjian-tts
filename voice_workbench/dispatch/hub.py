@@ -283,7 +283,8 @@ class MasterHub:
 
     def plan(self, title: str, voice: str, overrides: dict | None, texts, chunk: int | None = None,
              job: str = "", take: int = 0, fingerprint: str = "",
-             retry_failed: bool = False, priority: int = 0) -> dict:
+             retry_failed: bool = False, priority: int = 0,
+             pair_lengths: bool = False) -> dict:
         """把若干条文本切成任务放进池子；已存在的内容不会被重复入池。
 
         `texts` 两种形状都收：纯字符串（自测、无作品的场景）与
@@ -292,8 +293,9 @@ class MasterHub:
         `fingerprint` 是参考音频+模型的指纹，不是音色 id：id 不变而参考音频换了
         时必须产生新的 item / task，否则旧任务会被判成「已经派过」。
         `retry_failed=True` 只给用户手动重派用：自动分流不重试内容错误。
-        `priority` 越大越先派；同优先级仍按入池顺序 FIFO。本轮没有时间片
-        aging，持续的高优先级流量仍会延后低优先级任务。
+        `priority` 越大越先派；同优先级按入池顺序，`_take` 另按等待时长做 aging。
+        `pair_lengths=True` 先把文本按长度排序再切块，让同一批的长短更接近，
+        减少批量后端的 padding；默认关闭，保持原有顺序和任务 id。
         """
         # 不传就用配置里的每批条数；传了就按传的（界面、自测、外部脚本都可以指定）。
         chunk = self.settings["chunk"] if chunk is None else max(1, int(chunk))
@@ -311,6 +313,9 @@ class MasterHub:
             if text.strip():
                 items.append({"idx": index, "text": text,
                               "spec": p.spec_digest(text, voice_key, overrides, take=take)})
+        if pair_lengths:
+            # 稳定排序：同长度的文本仍保持原顺序；idx 不参与排序，回填照旧按 idx。
+            items.sort(key=lambda part: len(part["text"]))
         created, reused, retried, fresh = [], 0, 0, []
         # 尾巴只有 1 条时并回上一组：1 条的一组在批量后端里凑不成批，纯批量
         # 从机（没有原生引擎）会卡在它上面。但不能把组撑过 8 条——批量上限

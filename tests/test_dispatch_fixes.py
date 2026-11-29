@@ -156,6 +156,23 @@ def test_aging_lets_an_old_low_priority_task_catch_up(tmp_path):
     assert hub.tasks[high]["state"] == p.QUEUED
 
 
+def test_length_pairing_groups_similar_lengths_when_asked(tmp_path):
+    hub = MasterHub(tmp_path)
+    texts = [
+        {"idx": 1, "text": "七八九十"},
+        {"idx": 2, "text": "一"},
+        {"idx": 3, "text": "四五六"},
+        {"idx": 4, "text": "二三"},
+    ]
+    created = hub.plan("作品", "voice-1", None, texts, chunk=2,
+                       job="j-pair", pair_lengths=True)["created"]
+    assert len(created) == 2
+    first = {item["idx"] for item in hub.tasks[created[0]]["items"]}
+    second = {item["idx"] for item in hub.tasks[created[1]]["items"]}
+    assert first == {2, 4}, "短文本应配成同一批，而不是和长文本混在一起"
+    assert second == {1, 3}
+
+
 def test_cancel_job_takes_a_running_task_away(tmp_path):
     hub = MasterHub(tmp_path)
     ident = _plan(hub, [{"idx": 1, "text": "一"}])["created"][0]
