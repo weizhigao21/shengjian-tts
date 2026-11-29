@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -247,3 +248,24 @@ def test_cancel_job_takes_a_running_task_away(tmp_path):
     assert hub.cancel_job("job-fix") == 1
     assert hub.tasks[ident]["state"] == p.CANCELLED
     assert hub.poll("slave-a", "STUDIO", run=run["id"], epoch=run["epoch"])["lost"] is True
+
+
+def test_four_item_uploads_survive_parallel_writers(tmp_path):
+    """P1-6 压测：4 路同时写不同条目，唯一 .part 不能互相踩，回执也不能丢。"""
+    hub = MasterHub(tmp_path)
+    ident = _plan(hub, [{"idx": i, "text": f"第{i}段"} for i in range(1, 5)],
+                  chunk=4)["created"][0]
+    run = hub.poll("slave-a", "STUDIO")["run"]
+    hub.start("slave-a", run["id"], run["epoch"])
+
+    def send(item):
+        data = wav_bytes(f"parallel-{item['idx']}".encode())
+        return hub.upload("slave-a", run["id"], item["id"], run["epoch"], data,
+                          hashlib.sha256(data).hexdigest(), spec=item["spec"])
+
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="upload-test") as pool:
+        results = list(pool.map(send, run["items"]))
+    assert all(answer["ok"] and not answer["duplicate"] for answer in results)
+    assert len(hub.tasks[ident]["received"]) == 4
+    assert hub.tasks[ident]["done"] == 4
+    assert sorted(answer["index"] for answer in results) == [1, 2, 3, 4]
