@@ -199,7 +199,7 @@ service.log -> service-1
 改为：
 
 ```python
-log_level=os.environ.get("SHENGJIAN_SERVICE_LOG_LEVEL", "warning")
+log_level = (os.environ.get("SHENGJIAN_SERVICE_LOG_LEVEL") or "warning").strip().lower()
 ```
 
 - 默认 `warning`：保留启动失败、500、未捕获异常，不再记录每次 200 轮询。
@@ -215,8 +215,9 @@ log_level=os.environ.get("SHENGJIAN_SERVICE_LOG_LEVEL", "warning")
 
 **验证**
 
-- 单测：`tests/test_service_log_rotation.py` 4 项通过；新增控制器回归可断言 `_rotate_service_log` 与模块函数行为一致（若 GUI 依赖过重则以模块测试 + 真机轮转文件名为准）。
-- 真机：重启后观察 10 分钟，`service.log` 增长应主要来自启动与错误，不再出现逐请求行；`service-1/2/3.log` 按顺序生成。
+- 单测：`tests/test_service_log_rotation.py` 5 项通过，包含控制器 `_rotate_service_log` 与模块函数的顺序一致性。
+- 真机：主端重启后 20 分钟 `service.log` 保持 `8,369,681` 字节不变，不再出现逐请求行；从机 `service.log` 也停在 `7,913,334` 字节。
+- 轮转：本机已有日志低于 10 MB 阈值，未触发真实轮转；顺序由单测覆盖，下一轮超限时按正确顺序生成 `service-1/2/3`。
 - 长跑：下一轮批量结束后统计 `logs` 目录总大小，应稳定在 4 份上限附近。
 
 **回滚**：还原 `__main__.py` 的 `log_level="info"`；轮转修复无需回滚（旧实现是确定缺陷）。
