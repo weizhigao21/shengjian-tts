@@ -60,7 +60,7 @@
 | 编号 | 问题 | 位置 | 影响 | 状态 |
 |---|---|---|---|---|
 | P0-1 | 失败任务无法重派，`plan` 命中 FAILED 直接 reused | `hub.py` plan/_take、`http_api/dispatch.py` | 一条坏文本锁死整段，只能删账本 | 已验证 |
-| P0-2 | 手动派发不暂停本地队列，本地与远端重复计算 | `http_api/dispatch.py` | 远端结果被 adopter 跳过，两台机器白烧 | 已实现，待补路由级用例 |
+| P0-2 | 手动派发不暂停本地队列，本地与远端重复计算 | `http_api/dispatch.py` | 远端结果被 adopter 跳过，两台机器白烧 | 已验证（含 clear 恢复） |
 | P0-3 | task/item 幂等键不含 fingerprint/overrides/take；spec 用 voice id | `hub.py` plan、`protocol.py` spec_digest | 改参数、换参考音频不重算；改标题产生重复任务 | 已验证 |
 | P0-4 | 从机只判 `run` 有无，不校验 id/epoch；hub 在 run 失效时另派新活 | `agent.py` _run_task_v3、`hub.py` poll | 从机算旧批、新批空转，上传全 409 | 已验证 |
 | P0-5 | 回填无 spec/代际校验；上传不验 WAV | `hub.py` upload、`adopter.py`、`agent.py` | 旧 take/旧音色/坏音频可能装进当前段 | 已验证 |
@@ -104,6 +104,7 @@
 - `dispatch_plan` 在 `m.lock` 内完成 `plan` + `store.pause_segments(job_id, idxs, True)`，与 `dispatch/auto.py` 同源。
 - 返回 `paused` 数量，便于诊断。
 - 验收：手动派发后本地队列不再取这些段；`clear` 后恢复。
+- 路由级回归：派发后 `paused` 计数增加、对应段 `queue_paused=1`；`POST /handoff/dispatch/clear` 后恢复为 0。
 
 ### P0-3 身份键统一
 
@@ -222,18 +223,18 @@
 - `tests/test_dispatch_fixes.py`：身份键（指纹/标题）、失败重派且不重算已收回执、旧 run 不串新批、陈旧 spec、坏音频、deadline 回收、取消运行中任务、peer 连续失败冷却、优先级先于 FIFO、aging 追上新鲜高优先级、可选长度配对、容量适配、显存紧张小批优先、陈旧指标不影响顺序、上传宽限补传、4 路并发上传。
 - `tests/test_handoff.py`：batch 不带 `tasks.sqlite3`（full 才带）、batch 接收保留从机本机音色与模板、错误配对码限速。
 - `tests/test_dispatch_store.py` / `test_local_worker.py`：陈旧修订号拒写、终态任务内存回收、本机工人部分成功后交回。
-- `tests/test_dispatch.py` / `test_dispatch_v3.py`：主路径、v2/v3 协议回退。
+- `tests/test_dispatch.py` / `test_dispatch_v3.py`：主路径、v2/v3 协议回退、手动派发的本地暂停与 clear 恢复。
 - `tests/test_selftest.py`：50 条池子回环；夹具已改为真实 WAV，确保音频校验不会误杀。
-- 尚未自动化：HTTP 手动派发暂停、上传宽限续传、从机崩溃续跑、并发上传压测、规模用例。
+- 尚未自动化：从机崩溃后续跑、四路以上并发规模/长时间用例、TLS/绑定边界。
 
 基线命令（PowerShell）：
 
 ```powershell
 cd E:\code\集成文本生语音程序
-.venv\Scripts\python.exe -m pytest tests/test_dispatch.py tests/test_dispatch_v3.py tests/test_dispatch_store.py tests/test_dispatch_auto.py tests/test_dispatch_return.py tests/test_dispatch_link.py tests/test_dispatch_fixes.py tests/test_local_worker.py tests/test_handoff.py -q
+.venv\Scripts\python.exe -m pytest tests -q --no-header
 ```
 
-本轮实测：合并运行 dispatch/handoff/自测/边界/服务/UI 共 20 个测试文件，`237 passed`（1 条依赖库弃用警告）。其中 `test_handoff.py + test_dispatch_fixes.py` 63 条。
+本轮实测：全量 `pytest tests -q --no-header` 为 `1294 passed, 2 skipped, 3 warnings`（5:31）。其中 2 条是依赖库弃用提示，1 条是测试期间 metrics 采样线程的 `Popen` 上下文告警。相关 20 个 dispatch/handoff 文件仍为 238 passed。
 
 ## 7. 进度记录
 
@@ -255,6 +256,8 @@ cd E:\code\集成文本生语音程序
 | 2026-11-29 | P1-6 补 4 路并发上传回归 | 汇总回归 235 passed |
 | 2026-11-29 | P1-8 错误配对码限速 | handoff 47 passed；TLS/绑定仍遗留 |
 | 2026-11-29 | P1-3 补上传宽限补传回归 | 汇总回归 237 passed；真机 kill 恢复仍遗留 |
+| 2026-11-29 | 全量 `pytest tests` | 1293 passed, 2 skipped, 2 warnings（5:23） |
+| 2026-11-29 | P0-2 路由级暂停/恢复用例 | 全量回归 1294 passed, 2 skipped |
 
 ## 8. 风险与回滚
 

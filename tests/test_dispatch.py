@@ -273,6 +273,38 @@ def test_planning_from_a_job_that_has_nothing_pending_says_so(tmp_path):
         assert "没有待生成" in refused.json()["msg"]
 
 
+def test_manual_dispatch_pauses_the_local_queue_for_that_job(tmp_path):
+    """P0-2 路由级验收：手动派发后本地队列必须跳过被派走的段。"""
+    from fastapi.testclient import TestClient
+    from test_service import ControlledRunner
+    from voice_workbench.api import create_app
+
+    runner = ControlledRunner()
+    runner.block.set()
+    with TestClient(create_app(tmp_path, runner)) as client:
+        job_id = client.post("/jobs", json={
+            "title": "手动派发暂停",
+            "segments": [{"text": "第一句"}, {"text": "第二句"}],
+        }).json()["job_id"]
+        for _ in range(200):
+            job = client.get(f"/jobs/{job_id}").json()
+            if any(segment["status"] == "running" for segment in job["segments"]):
+                break
+            time.sleep(0.01)
+        answer = client.post("/handoff/dispatch", json={"job_id": job_id, "chunk": 1})
+        assert answer.status_code == 202
+        assert answer.json()["paused"] >= 1
+        after = client.get(f"/jobs/{job_id}").json()
+        queued = [segment for segment in after["segments"] if segment["status"] == "queued"]
+        assert queued and all(segment["queue_paused"] == 1 for segment in queued)
+        cleared = client.post("/handoff/dispatch/clear").json()
+        assert cleared["resumed"] >= 1
+        after_clear = client.get(f"/jobs/{job_id}").json()
+        queued = [segment for segment in after_clear["segments"] if segment["status"] == "queued"]
+        assert queued and all(segment["queue_paused"] == 0 for segment in queued)
+        runner.block.clear()
+
+
 def test_starting_the_agent_without_an_address_is_rejected(tmp_path):
     from fastapi.testclient import TestClient
     from voice_workbench.api import create_app
