@@ -144,30 +144,12 @@ class ServiceController:
             self.reconnect_button.setEnabled(True)
 
     def _rotate_service_log(self):
-        """服务日志只在**启动服务**时轮转一次，按大小封顶。
+        """启动服务前轮转一次；复用模块级实现，避免两份方向相反的代码。
 
-        为什么不用 RotatingFileHandler：写这个文件的是子进程的 stdout 重定向，
-        不是 Python logging——轮转只能发生在「打开文件之前」。为什么够用：
-        一次会话内日志最多涨几十 MB（这次实测 5 小时 117 MB），启动时轮转
-        一轮就封住了无限增长；运行中偶尔越界一点，下次启动收走。
-        保留 3 份旧日志，排查跨天问题时仍有得看。
+        这里曾复制过一份轮转逻辑，移动方向写反（把 service-3 搬到 service-2），
+        结果是旧备份被反向覆盖，`keep=3` 实际只剩一份。轮转规则只留一处。
         """
-        limit = 10 * 1024 * 1024
-        keep = 3
-        path = self.data_dir / "logs" / "service.log"
-        try:
-            if path.exists() and path.stat().st_size < limit:
-                return
-            for index in range(keep - 1, 0, -1):
-                older = path.with_name(f"service-{index}.log")
-                newer = path.with_name(f"service-{index + 1}.log")
-                if older.exists():
-                    newer.replace(older) if newer.exists() else older.rename(newer)
-            if path.exists():
-                path.rename(path.with_name("service-1.log"))
-        except OSError:
-            # 轮转失败不拦启动：大不了这份日志继续长，下次再收。
-            pass
+        rotate_service_log(self.data_dir, SERVICE_LOG_LIMIT, SERVICE_LOG_KEEP)
 
     def _service_output(self):
         path = self.data_dir / "logs" / "service.log"

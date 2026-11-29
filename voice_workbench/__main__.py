@@ -1,4 +1,5 @@
 import argparse
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -42,8 +43,12 @@ def main():
         from .api import create_app
         from .services.port_guard import clear_identity, write_identity
         app = create_app(args.data_dir)
+        # GUI 每秒多次轮询 /handoff、/health 和进度接口；uvicorn 默认的 access
+        # log 会把每次 200 都写进 service.log，长跑时一天能涨上百 MB。默认只留
+        # warning 及以上，排查请求时用环境变量临时恢复 info。
+        log_level = (os.environ.get("SHENGJIAN_SERVICE_LOG_LEVEL") or "warning").strip().lower()
         server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=args.port,
-                                             log_level="info", timeout_graceful_shutdown=3,
+                                             log_level=log_level, timeout_graceful_shutdown=3,
                                              loop="asyncio", http="h11", ws="none", lifespan="on"))
         app.state.server = server
         # A killed parent leaves this service listening; the marker is how the next

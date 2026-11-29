@@ -1,5 +1,27 @@
 # 更新记录
 
+## 0.19.3 · 2026-11-29（测试包）
+
+**运行时巡检修复：handoff 来源白名单、回环地址过滤、日志轮转与日志噪声**。
+
+- **网络边界**：两端 `config.json` 增加 `handoff.allow_ips`，只放行
+  `192.168.31.0/24` 与本机 `127.0.0.1/32`；绑定仍保留 `0.0.0.0`，换路由
+  不会因固定 IP 起不来，非白名单来源返回 403。
+- **地址污染**：`discovery` 通过 `GetIfEntry` 识别 Loopback 网卡（类型 24），
+  把 `62.106.75.243` 这类回环 `/32` 别名从 `usable_addresses()` 与定向广播
+  里剔除；`/handoff` 不再把它当可用地址展示。
+- **日志轮转**：控制器 `_rotate_service_log()` 改为复用模块级实现。旧副本把
+  `service-3 → service-2` 反向覆盖，`keep=3` 实际只剩一份，120 MB 旧日志
+  无法正常淘汰；修复后按 `service-2 → service-3、service-1 → service-2、
+  service.log → service-1` 顺序保留三份。
+- **日志体积**：服务默认 `log_level=warning`，不再为 GUI 每秒多次轮询写
+  access log；排查请求时设 `SHENGJIAN_SERVICE_LOG_LEVEL=info` 恢复。
+- **日志噪声**：`_HandoffServer.handle_error` 静默
+  `ConnectionResetError` / `ConnectionAbortedError` / `BrokenPipeError`，
+  对端中途断开不再打印完整堆栈；其他异常仍保留 traceback。
+- 测试：新增回环网卡过滤 2 项、连接重置静默 2 项、控制器轮转顺序 1 项；
+  全量 `pytest tests` 1315 passed, 2 skipped, 2 warnings。
+
 ## 0.19.2 · 2026-11-29（测试包）
 
 **主从调度收口：崩溃续跑、网络边界、一机多单与 hub 拆分**。

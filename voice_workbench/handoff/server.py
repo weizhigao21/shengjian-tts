@@ -18,6 +18,7 @@ from pathlib import Path
 import socket
 import sqlite3
 import ssl
+import sys
 import tempfile
 import threading
 import time
@@ -1398,14 +1399,28 @@ class _Handler(BaseHTTPRequestHandler):
         return start, min(end, total - 1)
 
 
-def _make_server(state: HandoffState, port: int):
-    class Server(ThreadingHTTPServer):
-        daemon_threads = True
-        allow_reuse_address = True
+class _HandoffServer(ThreadingHTTPServer):
+    """HTTP 服务本体：只把「对端已经走了」的异常静音，其余照常打堆栈。
 
+    从机的状态页/轮询会在响应写完前关连接，Windows 上表现为 WinError 10054。
+    标准库的 `handle_error` 对任何异常都打印完整 traceback，日志里于是出现
+    「服务异常」的假象；这类断开没有诊断价值，直接忽略。
+    """
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1],
+                      (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
+
+
+def _make_server(state: HandoffState, port: int):
     if getattr(state, "tls_incomplete", False):
         raise ssl.SSLError("handoff.tls_cert 与 handoff.tls_key 必须同时配置")
-    server = Server((getattr(state, "bind", "0.0.0.0"), port), _Handler)
+    server = _HandoffServer((getattr(state, "bind", "0.0.0.0"), port), _Handler)
     if getattr(state, "tls", False):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(state.tls_cert, state.tls_key)

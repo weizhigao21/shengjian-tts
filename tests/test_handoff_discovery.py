@@ -293,3 +293,40 @@ def test_find_target_says_when_it_only_found_itself(monkeypatch):
     with pytest.raises(client.HandoffError) as caught:
         client.find_target(deadline_seconds=0.1)
     assert "自己就在分发" in str(caught.value)
+
+
+def test_loopback_interface_alias_is_not_advertised(monkeypatch):
+    """回环网卡上的 /32 别名（例如 62.106.75.243）不能当成本机局域网地址。
+
+    它不是 127. 开头，原来的前缀过滤拦不住；只能靠 GetIfEntry 的网卡类型
+    （24 = Loopback）识别。否则手动地址和引导包里会混进一个对方永远连不上的
+    IP，排查时会被误导。
+    """
+    rows = [
+        ("192.168.31.57", "255.255.255.0", 11),
+        ("62.106.75.243", "255.255.255.0", 1),
+        ("127.0.0.1", "255.0.0.0", 1),
+        ("198.18.0.1", "255.255.255.252", 20),
+    ]
+    monkeypatch.setattr(discovery, "_ip_rows", lambda: rows)
+    monkeypatch.setattr(discovery, "_interface_type",
+                        lambda index: 24 if index == 1 else 6)
+
+    assert discovery.loopback_addresses() == {"62.106.75.243", "127.0.0.1"}
+    assert discovery.usable_addresses() == ["192.168.31.57"]
+    assert "62.106.75.243" in discovery.local_addresses(), "本机自检仍要包含它"
+    targets = discovery.broadcast_targets()
+    assert "62.106.75.255" not in targets, "不能向回环别名所在网段发定向广播"
+    assert "192.168.31.255" in targets
+    assert "255.255.255.255" in targets
+
+
+def test_loopback_lookup_failure_keeps_the_address(monkeypatch):
+    """查不到网卡类型时不能误杀：宁可多报一个地址，也不能让真实网卡消失。"""
+    monkeypatch.setattr(discovery, "_ip_rows", lambda: [
+        ("192.168.31.57", "255.255.255.0", 11),
+        ("62.106.75.243", "255.255.255.255", 1),
+    ])
+    monkeypatch.setattr(discovery, "_interface_type", lambda _index: 0)
+    assert discovery.loopback_addresses() == set()
+    assert discovery.usable_addresses() == ["192.168.31.57", "62.106.75.243"]

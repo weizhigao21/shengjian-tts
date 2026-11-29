@@ -55,43 +55,110 @@ def _mute_reset(sock):
         pass
 
 
+def _ip_rows():
+    """Windows 的 (地址, 掩码, 接口索引)；其他系统返回空列表。
+
+    以前这里只取地址和掩码，回环网卡上的 /32 别名（例如 UU 远程留下的
+    62.106.75.243）就会混进「可用地址」。接口索引是区分它和真实网卡的
+    唯一线索，所以单独留一份供 `loopback_addresses()` 使用。
+    """
+    rows = []
+    if os.name != "nt":
+        return rows
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Row(ctypes.Structure):
+            _fields_ = [("addr", wintypes.DWORD), ("index", wintypes.DWORD),
+                        ("mask", wintypes.DWORD), ("bcast", wintypes.DWORD),
+                        ("reasm", wintypes.DWORD), ("unused1", ctypes.c_ushort),
+                        ("unused2", ctypes.c_ushort)]
+
+        class Table(ctypes.Structure):
+            _fields_ = [("count", wintypes.DWORD), ("rows", Row * 32)]
+
+        size = wintypes.ULONG(0)
+        iphlpapi = ctypes.WinDLL("iphlpapi")
+        iphlpapi.GetIpAddrTable(None, ctypes.byref(size), False)
+        if size.value:
+            buffer = ctypes.create_string_buffer(size.value)
+            if iphlpapi.GetIpAddrTable(ctypes.byref(buffer), ctypes.byref(size), False) == 0:
+                table = ctypes.cast(buffer, ctypes.POINTER(Table)).contents
+                for i in range(min(table.count, 32)):
+                    row = table.rows[i]
+                    rows.append((socket.inet_ntoa(struct.pack("<I", row.addr)),
+                                 socket.inet_ntoa(struct.pack("<I", row.mask)),
+                                 int(row.index)))
+    except Exception:          # noqa: BLE001 - 拿不到就退回猜
+        return []
+    return rows
+
+
+def _interface_type(index):
+    """网卡类型；`MIB_IF_TYPE_LOOPBACK` 为 24，读取失败返回 0。
+
+    只查类型不查名字：名字会随系统语言变，24 是稳定的常量。
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class IfRow(ctypes.Structure):
+            _fields_ = [
+                ("wszName", wintypes.WCHAR * 256),
+                ("dwIndex", wintypes.DWORD),
+                ("dwType", wintypes.DWORD),
+                ("dwMtu", wintypes.DWORD),
+                ("dwSpeed", wintypes.DWORD),
+                ("dwPhysAddrLen", wintypes.DWORD),
+                ("bPhysAddr", ctypes.c_ubyte * 8),
+                ("dwAdminStatus", wintypes.DWORD),
+                ("dwOperStatus", wintypes.DWORD),
+                ("dwLastChange", wintypes.DWORD),
+                ("dwInOctets", wintypes.DWORD),
+                ("dwInUcastPkts", wintypes.DWORD),
+                ("dwInNUcastPkts", wintypes.DWORD),
+                ("dwInDiscards", wintypes.DWORD),
+                ("dwInErrors", wintypes.DWORD),
+                ("dwInUnknownProtos", wintypes.DWORD),
+                ("dwOutOctets", wintypes.DWORD),
+                ("dwOutUcastPkts", wintypes.DWORD),
+                ("dwOutNUcastPkts", wintypes.DWORD),
+                ("dwOutDiscards", wintypes.DWORD),
+                ("dwOutErrors", wintypes.DWORD),
+                ("dwOutQLen", wintypes.DWORD),
+                ("dwDescrLen", wintypes.DWORD),
+                ("bDescr", ctypes.c_ubyte * 256),
+            ]
+
+        row = IfRow()
+        row.dwIndex = int(index)
+        if ctypes.WinDLL("iphlpapi").GetIfEntry(ctypes.byref(row)) != 0:
+            return 0
+        return int(row.dwType)
+    except Exception:          # noqa: BLE001 - 查不到类型时按真实网卡处理
+        return 0
+
+
+def loopback_addresses():
+    """绑定在 Loopback 网卡上的地址，含 127.0.0.1 与 /32 别名。"""
+    return {address for address, _mask, index in _ip_rows()
+            if index and _interface_type(index) == 24}
+
+
 def local_networks():
     """本机每块网卡的 (地址, 掩码)，用来算定向广播、判断谁跟自己在同一网段。
 
     标准库只能查地址查不到掩码，所以要问一次 GetIpAddrTable；别的系统就不算了，
     退回按 /24 猜——反正下面还有全局广播兜底。
     """
+    rows = _ip_rows()
+    if rows:
+        return [(address, mask) for address, mask, _index in rows]
     nets = []
-    if os.name == "nt":
-        try:
-            import ctypes
-            from ctypes import wintypes
-
-            class Row(ctypes.Structure):
-                _fields_ = [("addr", wintypes.DWORD), ("index", wintypes.DWORD),
-                            ("mask", wintypes.DWORD), ("bcast", wintypes.DWORD),
-                            ("reasm", wintypes.DWORD), ("unused1", ctypes.c_ushort),
-                            ("unused2", ctypes.c_ushort)]
-
-            class Table(ctypes.Structure):
-                _fields_ = [("count", wintypes.DWORD), ("rows", Row * 32)]
-
-            size = wintypes.ULONG(0)
-            iphlpapi = ctypes.WinDLL("iphlpapi")
-            iphlpapi.GetIpAddrTable(None, ctypes.byref(size), False)
-            if size.value:
-                buffer = ctypes.create_string_buffer(size.value)
-                if iphlpapi.GetIpAddrTable(ctypes.byref(buffer), ctypes.byref(size), False) == 0:
-                    table = ctypes.cast(buffer, ctypes.POINTER(Table)).contents
-                    for i in range(min(table.count, 32)):
-                        row = table.rows[i]
-                        nets.append((socket.inet_ntoa(struct.pack("<I", row.addr)),
-                                     socket.inet_ntoa(struct.pack("<I", row.mask))))
-        except Exception:      # noqa: BLE001 - 拿不到就退回猜
-            nets = []
-    if not nets:
-        for address in _local_addresses():
-            nets.append((address, "255.255.255.0"))
+    for address in _local_addresses():
+        nets.append((address, "255.255.255.0"))
     return nets
 
 
@@ -123,8 +190,9 @@ def broadcast_targets():
     198.18.0.1 出去，对端永远收不到。定向广播是按网卡算出来的，绕不开这个坑。
     """
     targets = []
+    loopback = loopback_addresses()
     for address, mask in local_networks():
-        if _is_virtual(address):
+        if _is_virtual(address) or address in loopback:
             continue
         try:
             host = struct.unpack("<I", socket.inet_aton(address))[0]
@@ -166,8 +234,10 @@ def preference(host, nets=None):
 
 
 def usable_addresses():
-    """本机对外能用的地址（去掉 TUN、APIPA、回环），放进询问包里给对方看。"""
-    return [address for address, _mask in local_networks() if not _is_virtual(address)]
+    """本机对外能用的地址（去掉 TUN、APIPA、回环与 Loopback 网卡别名）。"""
+    loopback = loopback_addresses()
+    return [address for address, _mask in local_networks()
+            if not _is_virtual(address) and address not in loopback]
 
 
 def local_addresses():
