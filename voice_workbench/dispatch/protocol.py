@@ -106,6 +106,9 @@ MAX_ATTEMPTS_PER_PEER = 2
 # 一台从机连续失败几次后冷却多久（秒）。冷却针对「设备」，不是「任务」：
 # 坏机器不该在下一批活里继续撞墙。
 PEER_COOLDOWN = 300.0
+# 排队多久算一级「自然优先级」。高优先级任务仍先走，但低优先级任务等得足够久
+# 后，其有效优先级会追上，避免持续的高优先级流量把它永久压在队尾。
+AGING_SECONDS = 300.0
 
 # 结果回传的校验头。主端不信任「文件大小差不多」这件事。
 DIGEST_HEADER = "X-Digest"
@@ -249,7 +252,7 @@ __all__ = [
     "ORPHANED", "ENROLLED", "IDLE", "BUSY", "NEEDS_ASSETS", "UNSUPPORTED", "REVOKED",
     "OFFLINE", "OFF", "CONNECTING", "WAITING", "AGENT_RUNNING", "AGENT_ERROR",
     "LEASE_SECONDS", "DEFAULT_LEASE", "UPLOAD_GRACE", "DEFAULT_DEADLINE", "MAX_ATTEMPTS",
-    "MAX_ATTEMPTS_PER_PEER", "PEER_COOLDOWN",
+    "MAX_ATTEMPTS_PER_PEER", "PEER_COOLDOWN", "AGING_SECONDS",
     "DIGEST_HEADER", "SLAVE_HEADER", "EPOCH_HEADER", "ITEM_HEADER", "PROTOCOL_HEADER",
     "SPEC_HEADER", "TOKEN_HEADER", "ERRORS", "task_id", "item_key", "spec_digest", "item_id",
     "token_hash", "token_matches", "negotiate", "settings", "error_body",

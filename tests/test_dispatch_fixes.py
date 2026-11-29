@@ -142,6 +142,20 @@ def test_priority_tasks_go_before_normal_but_keep_fifo(tmp_path):
     assert other["id"] == high2
 
 
+def test_aging_lets_an_old_low_priority_task_catch_up(tmp_path):
+    clock = Clock()
+    hub = MasterHub(tmp_path, clock=clock)
+    low = hub.plan("低", "voice-1", None, [{"idx": 1, "text": "低"}],
+                   chunk=1, job="j-aged")["created"][0]
+    clock.advance(900)          # 低优先级任务等满 3 个 aging 周期
+    high = hub.plan("高", "voice-1", None, [{"idx": 1, "text": "高"}],
+                    chunk=1, job="j-fresh", priority=2)["created"][0]
+
+    run = hub.poll("slave-a", "STUDIO")["run"]
+    assert run["id"] == low, "等得够久的低优先级任务应追上新鲜的高优先级任务"
+    assert hub.tasks[high]["state"] == p.QUEUED
+
+
 def test_cancel_job_takes_a_running_task_away(tmp_path):
     hub = MasterHub(tmp_path)
     ident = _plan(hub, [{"idx": 1, "text": "一"}])["created"][0]

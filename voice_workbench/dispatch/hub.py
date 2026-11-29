@@ -734,8 +734,16 @@ class MasterHub:
                 task["slave_name"] = name or task["slave_name"]
                 self._renew(task, now, lease)
                 return task
-        for ident in sorted(self.order, key=lambda key: -int(
-                (self.tasks.get(key) or {}).get("priority") or 0)):
+        # 优先级 + aging：每等满 AGING_SECONDS，有效优先级 +1。高优先级仍先走，
+        # 但排队足够久的低优先级任务会追上来，不会被持续的新任务永久插队。
+        def rank(key):
+            queued = self.tasks.get(key) or {}
+            base = int(queued.get("priority") or 0)
+            created = float(queued.get("created") or 0)
+            aged = int(max(0.0, now - created) // p.AGING_SECONDS) if p.AGING_SECONDS else 0
+            return -(base + min(100, aged))
+
+        for ident in sorted(self.order, key=rank):
             task = self.tasks[ident]
             if task["state"] != p.QUEUED:
                 continue
