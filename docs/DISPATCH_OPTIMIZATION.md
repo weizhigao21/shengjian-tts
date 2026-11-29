@@ -86,7 +86,7 @@
 |---|---|---|---|---|
 | P2-1 | 一 peer 一单；无容量/显存/长度配对/优先级/aging | `hub.py` _take | 强卡闲置、弱卡 OOM、padding 浪费 | 部分完成：priority + aging + 长度配对 + 容量/显存软感知；一 peer 多单遗留 |
 | P2-2 | 7 天任务全量驻留；`order` 只增不减；inbox 无 GC；save_tasks 伪批量 | `hub.py`、`store.py` | 长期运行内存/IO/磁盘线性增长 | 已验证（order/inbox/内存/账本均回收） |
-| P2-3 | hub 1006 行、v2/v3 双写路径、无类型模型、死代码 | `hub.py` | 新人按文档误判，改一处要动两套 | 遗留 |
+| P2-3 | hub 1006 行、v2/v3 双写路径、无类型模型、死代码 | `hub.py` | 新人按文档误判，改一处要动两套 | 部分完成：调度排序抽到 `scheduler.py`；hub 拆分/v2-v3 收敛/类型模型仍遗留 |
 | P2-4 | 缺崩溃/并发/坏音频/陈旧 spec/手动派发/deadline 用例 | `tests/` | 上述缺陷无法被 CI 拦住 | 部分完成：新增 peer 冷却、CAS、本机部分成功；并发/崩溃仍缺 |
 | P2-5 | `dispatch.protocol=2` 只拦 enroll，poll/run 仍走 v3 | `server.py` | 回滚开关名不副实 | 已验证 |
 
@@ -199,6 +199,12 @@
 - 本轮不做一 peer 多单；这些仍留在 P2-1 后续。
 - 验收：高优先级任务先于低优先级任务被领走；等得够久的低优先级任务能追上新鲜的高优先级任务；开启长度配对后短文本与短文本同批；同优先级下设备批量放得下的任务先于超批量任务；显存紧张时小批先走；陈旧资源快照不影响顺序；旧账本缺 `priority` 时按 0 处理。
 
+### P2-3 调度策略抽离
+
+- 新增 `voice_workbench/dispatch/scheduler.py`：`remaining_items`、`effective_priority`、`capacity_rank`、`rank_key` 四个纯函数，不碰锁、账本与网络。
+- `hub._take` 只保留「遍历候选、硬约束、领取」；排序原因集中在 scheduler，可脱离运行中的 hub 单测。
+- 本轮没有做 `hub.py` 整体拆分、v2/v3 写入路径收敛、类型模型与死代码清理；这些仍是 P2-3 后续。
+
 ### P2-5 回滚开关
 
 - `_dispatch_v3` 入口检查 `hub.protocol >= 3`，否则回 `DISPATCH_VERSION`。
@@ -209,6 +215,7 @@
 
 每项修复至少补一条回归用例。当前已自动化覆盖：
 
+- `tests/test_dispatch_scheduler.py`：纯函数层覆盖剩余条目、优先级压过容量、容量打平、aging 封顶、显存压力与指标过期。
 - `tests/test_dispatch_fixes.py`：身份键（指纹/标题）、失败重派且不重算已收回执、旧 run 不串新批、陈旧 spec、坏音频、deadline 回收、取消运行中任务、peer 连续失败冷却、优先级先于 FIFO、aging 追上新鲜高优先级、可选长度配对、容量适配、显存紧张小批优先、陈旧指标不影响顺序。
 - `tests/test_handoff.py`：batch 不带 `tasks.sqlite3`（full 才带）、batch 接收保留从机本机音色与模板。
 - `tests/test_dispatch_store.py` / `test_local_worker.py`：陈旧修订号拒写、终态任务内存回收、本机工人部分成功后交回。
@@ -223,7 +230,7 @@ cd E:\code\集成文本生语音程序
 .venv\Scripts\python.exe -m pytest tests/test_dispatch.py tests/test_dispatch_v3.py tests/test_dispatch_store.py tests/test_dispatch_auto.py tests/test_dispatch_return.py tests/test_dispatch_link.py tests/test_dispatch_fixes.py tests/test_local_worker.py tests/test_handoff.py -q
 ```
 
-本轮实测：合并运行 dispatch/handoff/自测/边界/服务/UI 共 19 个测试文件，`229 passed`（1 条依赖库弃用警告）。其中 `test_handoff.py + test_dispatch_fixes.py` 60 条。
+本轮实测：合并运行 dispatch/handoff/自测/边界/服务/UI 共 20 个测试文件，`234 passed`（1 条依赖库弃用警告）。其中 `test_handoff.py + test_dispatch_fixes.py` 60 条。
 
 ## 7. 进度记录
 
@@ -241,6 +248,7 @@ cd E:\code\集成文本生语音程序
 | 2026-11-29 | P2-1 第二小步：aging | 汇总回归 224 passed, 1 warning |
 | 2026-11-29 | P2-1 第三小步：可选长度配对 | 核心 dispatch 73 passed；容量/多单仍遗留 |
 | 2026-11-29 | P2-1 第四小步：容量/显存软感知 | 容量调度 4 例全绿；一 peer 多单仍遗留 |
+| 2026-11-29 | P2-3 第一步：调度排序抽出纯函数 | 新增 scheduler 5 例；汇总回归 234 passed |
 
 ## 8. 风险与回滚
 
@@ -251,7 +259,7 @@ cd E:\code\集成文本生语音程序
 ## 9. 遗留与下一轮
 
 - P2-1 已做 `priority` + `aging` + 可选 `pair_lengths` + 容量/显存软感知；一 peer 多单仍未做。
-- P2-3 `hub.py` 拆分与类型模型未做；v2/v3 写入路径仍共用一份状态机。
+- P2-3 调度排序已抽到 `scheduler.py`；`hub.py` 整体拆分、类型模型与 v2/v3 写入路径收敛未做。
 - P1-3 的上传宽限与从机断点续跑只做到实现级，缺真机 kill 恢复演练。
 - P1-6 并发上传只有实现，缺 4 路并发压测；P1-8 配对码持久化、速率限制、`0.0.0.0`/HTTP 明文边界未收紧。
 - 本轮修改已提交并推送到 `main`；提交序列可在仓库历史查看（最新为 P2-1 aging）。
