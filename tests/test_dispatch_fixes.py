@@ -269,3 +269,30 @@ def test_four_item_uploads_survive_parallel_writers(tmp_path):
     assert len(hub.tasks[ident]["received"]) == 4
     assert hub.tasks[ident]["done"] == 4
     assert sorted(answer["index"] for answer in results) == [1, 2, 3, 4]
+
+
+def test_expired_run_keeps_upload_grace_for_the_same_epoch(tmp_path):
+    """P1-3：租约到期但已有回执时先 ORPHANED；原从机同 epoch 仍可补传。"""
+    clock = Clock()
+    hub = MasterHub(tmp_path, clock=clock)
+    ident = _plan(hub, [{"idx": 1, "text": "一"}, {"idx": 2, "text": "二"}],
+                  chunk=2)["created"][0]
+    run = hub.poll("slave-a", "STUDIO")["run"]
+    hub.start("slave-a", run["id"], run["epoch"])
+    first = run["items"][0]
+    data = wav_bytes(b"first")
+    hub.upload("slave-a", run["id"], first["id"], run["epoch"], data,
+               hashlib.sha256(data).hexdigest(), spec=first["spec"])
+
+    clock.advance(hub.lease_v3 + 1.0)
+    resumed = hub.poll("slave-a", "STUDIO", run=run["id"], epoch=run["epoch"])
+    assert resumed["run"]["id"] == run["id"]
+    assert hub.tasks[ident]["run_state"] == p.ORPHANED
+
+    second = run["items"][1]
+    data2 = wav_bytes(b"second")
+    hub.upload("slave-a", run["id"], second["id"], run["epoch"], data2,
+               hashlib.sha256(data2).hexdigest(), spec=second["spec"])
+    assert len(hub.tasks[ident]["received"]) == 2
+    assert hub.commit("slave-a", run["id"], run["epoch"],
+                      items=[first["id"], second["id"]])["state"] == p.DONE
