@@ -151,6 +151,7 @@ ERRORS = {
     "DISPATCH_PAUSED": (503, "主电脑暂停了派活"),
     "DISPATCH_DISK_LOW": (507, "主电脑磁盘空间不足，暂时不接收结果"),
     "DISPATCH_TOO_LARGE": (413, "回传的文件超过单条上限"),
+    "DISPATCH_RATE_LIMIT": (429, "配对码错误次数过多，请稍后再试"),
     "DISPATCH_NOT_IMPLEMENTED": (501, "这一步还没有在这个版本里实现"),
 }
 

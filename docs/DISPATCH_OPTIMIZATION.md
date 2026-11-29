@@ -77,7 +77,7 @@
 | P1-5 | 进度覆盖、adopted/skipped 仅进程内计数、throughput 取插入序 | `hub.py` poll/_return/snapshot | 已收条数归零；跨会话数字对不上 | 已实现，现有回填用例通过 |
 | P1-6 | 上传在全局锁内写盘；`.part` 文件名不唯一 | `hub.py` upload/accept_result | 上传峰值阻塞所有 peer 心跳 | 已验证（4 路并发） |
 | P1-7 | 跨进程写为 last-writer-wins，`_expire` 盲写 | `store.py` save_task、`hub.py` _expire | 多进程时覆盖新租约/epoch | 已验证（陈旧修订号被拒） |
-| P1-8 | `revoke` 无 HTTP 入口；enroll 可轮换 token；配对码持久化 | `hub.py` enroll/revoke、`server.py` | 无法从界面踢设备；持码者可顶替身份 | 部分完成：revoke 路由已补，配对码/TLS 仍遗留 |
+| P1-8 | `revoke` 无 HTTP 入口；enroll 可轮换 token；配对码持久化 | `hub.py` enroll/revoke、`server.py` | 无法从界面踢设备；持码者可顶替身份 | 部分完成：revoke、配对码持久化、错误次数限速；TLS/绑定边界遗留 |
 | P1-9 | 本地工人任一段失败即整单失败，不上传已成功的段 | `local_worker.py` _run_task | 一条坏文本白算 7 段 | 已验证（部分成功用例） |
 
 ### P2：性能、维护与扩展
@@ -181,7 +181,9 @@
 
 - 新增 `POST /handoff/peers/{slave}/revoke`。
 - `enroll` 在已有 token 且请求 token 不匹配时记一条警告事件（保留轮换行为，避免丢 token 的从机无法自助恢复），文档明确「配对码是长期入场券」。
-- 后续可加 IP 白名单/TLS；本轮不做。
+- 配对码与端口写入 `data/pairing/link.json`，重启沿用；`test_link_persistence.py` 已覆盖。
+- 错误配对码按来源 IP 限速：60 秒内错 10 次，封 5 分钟，返回 `DISPATCH_RATE_LIMIT`(429)；成功请求清零。GET 资产路径与 POST 派活路径都计数。
+- 后续可加 IP 白名单/TLS；当前仍绑定 `0.0.0.0`、走 HTTP 明文，适用于可信局域网，本轮不做。
 
 ### P1-9 本地工人部分成功
 
@@ -217,7 +219,7 @@
 
 - `tests/test_dispatch_scheduler.py`：纯函数层覆盖剩余条目、优先级压过容量、容量打平、aging 封顶、显存压力与指标过期。
 - `tests/test_dispatch_fixes.py`：身份键（指纹/标题）、失败重派且不重算已收回执、旧 run 不串新批、陈旧 spec、坏音频、deadline 回收、取消运行中任务、peer 连续失败冷却、优先级先于 FIFO、aging 追上新鲜高优先级、可选长度配对、容量适配、显存紧张小批优先、陈旧指标不影响顺序、4 路并发上传。
-- `tests/test_handoff.py`：batch 不带 `tasks.sqlite3`（full 才带）、batch 接收保留从机本机音色与模板。
+- `tests/test_handoff.py`：batch 不带 `tasks.sqlite3`（full 才带）、batch 接收保留从机本机音色与模板、错误配对码限速。
 - `tests/test_dispatch_store.py` / `test_local_worker.py`：陈旧修订号拒写、终态任务内存回收、本机工人部分成功后交回。
 - `tests/test_dispatch.py` / `test_dispatch_v3.py`：主路径、v2/v3 协议回退。
 - `tests/test_selftest.py`：50 条池子回环；夹具已改为真实 WAV，确保音频校验不会误杀。
@@ -230,7 +232,7 @@ cd E:\code\集成文本生语音程序
 .venv\Scripts\python.exe -m pytest tests/test_dispatch.py tests/test_dispatch_v3.py tests/test_dispatch_store.py tests/test_dispatch_auto.py tests/test_dispatch_return.py tests/test_dispatch_link.py tests/test_dispatch_fixes.py tests/test_local_worker.py tests/test_handoff.py -q
 ```
 
-本轮实测：合并运行 dispatch/handoff/自测/边界/服务/UI 共 20 个测试文件，`235 passed`（1 条依赖库弃用警告）。其中 `test_handoff.py + test_dispatch_fixes.py` 61 条。
+本轮实测：合并运行 dispatch/handoff/自测/边界/服务/UI 共 20 个测试文件，`236 passed`（1 条依赖库弃用警告）。其中 `test_handoff.py + test_dispatch_fixes.py` 62 条。
 
 ## 7. 进度记录
 
@@ -250,6 +252,7 @@ cd E:\code\集成文本生语音程序
 | 2026-11-29 | P2-1 第四小步：容量/显存软感知 | 容量调度 4 例全绿；一 peer 多单仍遗留 |
 | 2026-11-29 | P2-3 第一步：调度排序抽出纯函数 | 新增 scheduler 5 例；汇总回归 234 passed |
 | 2026-11-29 | P1-6 补 4 路并发上传回归 | 汇总回归 235 passed |
+| 2026-11-29 | P1-8 错误配对码限速 | handoff 47 passed；TLS/绑定仍遗留 |
 
 ## 8. 风险与回滚
 
@@ -262,5 +265,5 @@ cd E:\code\集成文本生语音程序
 - P2-1 已做 `priority` + `aging` + 可选 `pair_lengths` + 容量/显存软感知；一 peer 多单仍未做。
 - P2-3 调度排序已抽到 `scheduler.py`；`hub.py` 整体拆分、类型模型与 v2/v3 写入路径收敛未做。
 - P1-3 的上传宽限与从机断点续跑只做到实现级，缺真机 kill 恢复演练。
-- P1-6 并发上传已有 4 路回归；P1-8 配对码持久化、速率限制、`0.0.0.0`/HTTP 明文边界未收紧。
+- P1-6 并发上传已有 4 路回归；P1-8 已有 revoke、配对码持久化与错误次数限速；IP 白名单/TLS、`0.0.0.0` 绑定与 HTTP 明文边界未收紧。
 - 本轮修改已提交并推送到 `main`；提交序列可在仓库历史查看（最新为 P2-1 aging）。

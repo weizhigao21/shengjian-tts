@@ -251,6 +251,18 @@ def test_wrong_code_is_refused(running):
     assert caught.value.code == 403
 
 
+def test_repeated_wrong_dispatch_codes_get_rate_limited(running):
+    _state, status = running
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for _ in range(handoff_server.BAD_CODE_LIMIT):
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            opener.open(f"http://127.0.0.1:{status['port']}/WRONGCODE/dispatch/enroll")
+        assert caught.value.code == 403
+    with pytest.raises(urllib.error.HTTPError) as caught:
+        opener.open(f"http://127.0.0.1:{status['port']}/WRONGCODE/dispatch/enroll")
+    assert caught.value.code == 429
+
+
 def test_bootstrap_zip_carries_launcher_and_readme(running):
     state, status = running
     payload = handoff_server.build_bootstrap_zip("192.168.1.5", status["port"], "ABCD2345",

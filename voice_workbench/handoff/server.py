@@ -41,6 +41,12 @@ DEVICE_TTL = 180.0
 _ADDRESS_TTL = 5.0
 _ADDRESS_CACHE = {"at": 0.0, "value": []}
 
+# 配对码错误次数限速：同一来源 60 秒内错 10 次，封 5 分钟。配对码是长期
+# 入场券，不能让人在局域网里无限次试；正常用户几乎不会连续输错 10 次。
+BAD_CODE_WINDOW = 60.0
+BAD_CODE_LIMIT = 10
+BAD_CODE_BLOCK = 300.0
+
 
 def pairing_code(length=8):
     return "".join(ALPHABET[b % len(ALPHABET)] for b in os.urandom(length))
@@ -307,6 +313,9 @@ class HandoffState:
         # 主电脑点了「允许」之后按令牌单发一次。
         self.pairs = PairRegistry()
         self.responder = None
+        # 来源 IP -> {since, count, blocked_until}。只在配对码错误时累计；
+        # 不落盘，重启即清零，避免把临时封禁状态写进用户数据。
+        self.bad_codes = {}
         # 任务池与交接会话同寿命：主端「开始分发」之后才可能有人来领活，
         # 「结束分发」时把在跑的任务放回队列，下次开启继续派。
         #
@@ -323,6 +332,33 @@ class HandoffState:
             return {}
         value = raw.get("dispatch")
         return value if isinstance(value, dict) else {}
+
+    def allow_bad_code(self, source, now=None) -> bool:
+        """配对码错误计数；返回 False 表示这个来源应直接收到 429。
+
+        计数只在错误码路径上调用，成功请求会 `clear_bad_code`。参数 `now`
+        给测试注入假时钟用，生产调用不传。
+        """
+        source = str(source or "")
+        now = time.time() if now is None else float(now)
+        with self.lock:
+            row = self.bad_codes.get(source)
+            if row and now < float(row.get("blocked_until") or 0):
+                return False
+            if not row or now - float(row.get("since") or 0) >= BAD_CODE_WINDOW:
+                row = {"since": now, "count": 0, "blocked_until": 0.0}
+            row["count"] = int(row.get("count") or 0) + 1
+            if row["count"] > BAD_CODE_LIMIT:
+                row["blocked_until"] = now + BAD_CODE_BLOCK
+                allowed = False
+            else:
+                allowed = True
+            self.bad_codes[source] = row
+            return allowed
+
+    def clear_bad_code(self, source) -> None:
+        with self.lock:
+            self.bad_codes.pop(str(source or ""), None)
 
     # -- lifecycle ---------------------------------------------------------
     def start(self, scope="batch", port=0):
@@ -780,8 +816,12 @@ class _Handler(BaseHTTPRequestHandler):
             # 以前两者都是 403 一段纯文本，从机只能显示「HTTP 403」。
             if not linked:
                 return self._dispatch_error("DISPATCH_NOT_READY")
+            source = self.client_address[0]
             if not code_ok:
+                if not state.allow_bad_code(source):
+                    return self._dispatch_error("DISPATCH_RATE_LIMIT")
                 return self._dispatch_error("DISPATCH_BAD_CODE")
+            state.clear_bad_code(source)
             return self._dispatch(parts[2:])
         return self._deny(404, "没有这个地址。")
 
@@ -1031,6 +1071,13 @@ class _Handler(BaseHTTPRequestHandler):
         state = self._state()
         if not parts:
             return self._landing()
+        source = self.client_address[0]
+        if parts[0] not in ("health", "request") and parts[0] != state.code:
+            if not state.allow_bad_code(source):
+                return self._deny(429, "配对码错误次数过多，请稍后再试。")
+            return self._deny(403, "配对码不正确，或主电脑已结束交接。")
+        if parts[0] not in ("health", "request"):
+            state.clear_bad_code(source)
         if parts[0] == "health":
             with state.lock:
                 return self._json_body({"ok": True, "phase": state.phase,
