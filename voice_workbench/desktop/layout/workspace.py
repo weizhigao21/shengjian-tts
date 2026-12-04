@@ -1,7 +1,7 @@
 """UiLayout responsibilities, composed by the owning Qt widget."""
 from __future__ import annotations
 import time
-from PyQt6.QtCore import Qt, QSize, QTimer
+from PyQt6.QtCore import Qt, QSize, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QFrame, QMessageBox, QVBoxLayout, QAbstractItemView, QGraphicsDropShadowEffect, QHBoxLayout, QHeaderView, QLabel,
@@ -14,6 +14,29 @@ from .generation import GenerationLayout
 from .player import PlayerLayout
 from .workflow import WorkflowLayout
 from ..components.inference_status import InferenceStatus
+
+
+class ServiceBanner(ElidedLabel):
+    """The footer service line is also the always-available recovery entry."""
+    clicked = pyqtSignal()
+
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName("本地服务状态，点击查看连接选项")
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class UiLayout(GenerationLayout, PlayerLayout, WorkflowLayout):
@@ -96,10 +119,11 @@ class UiLayout(GenerationLayout, PlayerLayout, WorkflowLayout):
         self.version_label.setObjectName("appVersion")
         self.version_label.setToolTip("声笺 · 本地配音工作台")
         footer_layout.addWidget(self.version_label)
-        self.banner = ElidedLabel("连接本地服务…")
+        self.banner = ServiceBanner("连接本地服务…")
         self.banner.setObjectName("banner")
         self.banner.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.banner.setToolTip(self.url)
+        self.banner.clicked.connect(self.service_banner_clicked)
         footer_layout.addWidget(self.banner, 1)
         nav.addWidget(footer)
         outer.addWidget(sidebar)
@@ -253,4 +277,5 @@ class UiLayout(GenerationLayout, PlayerLayout, WorkflowLayout):
     def _voices_tab(self):
         from ...library import LibraryPanel
         self.library = LibraryPanel(self)
+        self.library.bind()
         self.tabs.addWidget(self.library)

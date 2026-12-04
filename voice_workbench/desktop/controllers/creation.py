@@ -21,6 +21,8 @@ class CreationController:
                              or any(r.text.toPlainText().strip() for r in self.dialogue_editor.rows))
         self.resume_creation.setVisible(True)
         self.resume_creation.setEnabled(has_something)
+        self.resume_creation.set_description(
+            "回到刚才的编辑内容\n保留未保存的修改" if has_something else "还没有可继续的编辑内容")
 
     def resume_creation_editor(self):
         self.choose_creation_mode(self.editor_mode, dirty=False)
@@ -41,7 +43,8 @@ class CreationController:
         if self.submitting:
             return
         from ..api_client import checked
-        self.new_document()
+        if not self.new_document():
+            return
         self.choose_creation_mode(mode, dirty=False)
         if self.ready:
             self.submitting = True
@@ -51,6 +54,7 @@ class CreationController:
                 self.submitting = False
                 self.selected_job = job["id"]
                 self.editor_job_id = job["id"]
+                self._clear_unsaved_draft()
                 self.render_job(job)
                 self.update_generation_actions()
                 self.document_changed()
@@ -119,7 +123,7 @@ class CreationController:
         self.import_control.setVisible(mode == "article")
         self.generate_button.setText("全部生成" if mode == "dialogue" else "开始生成")
         self.warmup_button.setVisible(mode == "article")
-        self.format_hint.setText("Enter 新增对白 · Shift+Enter 换行" if mode == "dialogue" else "TXT / LRC / SRT / VTT")
+        self.format_hint.setText("Enter 新增对白 · Shift+Enter 换行" if mode == "dialogue" else "可导出：TXT / LRC / SRT / VTT")
         if mode == "dialogue":
             row = self.dialogue_editor.selected_row() or self.dialogue_editor.rows[0]
             self.dialogue_editor.select(row.identity)

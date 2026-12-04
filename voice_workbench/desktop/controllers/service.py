@@ -4,6 +4,7 @@ import os
 import subprocess
 from pathlib import Path
 from PyQt6.QtCore import QTimer
+from PyQt6.QtWidgets import QMenu
 from ...config import PROJECT_ROOT
 from ...runtime import service_command, service_executable
 from ...service_status import port_conflict, startup_failure
@@ -54,6 +55,23 @@ class ServiceController:
         self.ready = True
         self.poll()
 
+    def service_banner_clicked(self):
+        if self.ready:
+            self.navigate(2)
+            self.service_log.setFocus()
+            self.statusBar().showMessage("已打开工作流联动与服务诊断。", 3500)
+            return
+        menu = QMenu(self)
+        reconnect = menu.addAction("重新连接本地服务")
+        logs = menu.addAction("查看服务日志")
+        menu.setMinimumWidth(180)
+        chosen = menu.exec(self.banner.mapToGlobal(self.banner.rect().bottomLeft()))
+        if chosen == reconnect:
+            self.reconnect_service()
+        elif chosen == logs:
+            self.navigate(2)
+            self.service_log.setFocus()
+
     def reconnect_service(self):
         if self.connecting_service or self.closing:
             return
@@ -67,7 +85,7 @@ class ServiceController:
         self.service_launch_error = None
         self.service_blocked = False
         self.reconnect_button.setEnabled(False)
-        self.set_service_state("正在连接本地服务…", "connecting")
+        self.set_service_state("正在连接…", "connecting")
         self.call(lambda c: checked(c.get("/health")), self._existing_service, self._start_service)
 
     def _start_service(self, message):
@@ -135,8 +153,8 @@ class ServiceController:
         except Exception as exc:
             self.service_launch_error = str(exc)
             self.service_log.append("启动进程失败：" + str(exc))
-            self.set_service_state("启动失败 · 查看服务日志", "failed")
-            self.banner.setToolTip(str(exc))
+            self.set_service_state("服务启动失败", "failed")
+            self.banner.setToolTip(str(exc) + "\n点击查看重新连接与服务日志")
             if self.process_log:
                 self.process_log.close()
         finally:
@@ -176,8 +194,8 @@ class ServiceController:
         self._service_output()
         if self.service_launch_error and not self.connecting_service:
             self.ready = False
-            self.set_service_state("启动失败 · 查看服务日志", "failed")
-            self.banner.setToolTip(self.service_launch_error)
+            self.set_service_state("服务启动失败", "failed")
+            self.banner.setToolTip(f"{self.service_launch_error}\n点击查看重新连接与服务日志")
             return
         if self.owns_service and self.process and self.process.poll() is not None:
             self._service_failed()
@@ -205,8 +223,8 @@ class ServiceController:
                 self._service_failed()
                 return
             self.ready = False
-            self.set_service_state("未连接 · 查看服务日志", "failed")
-            self.banner.setToolTip(str(message))
+            self.set_service_state("未连接本地服务", "failed")
+            self.banner.setToolTip(str(message) + "\n点击查看重新连接与服务日志")
             if getattr(self, "last_connection_error", None) != str(message):
                 self.service_log.append("连接服务失败：" + str(message))
                 self.last_connection_error = str(message)
@@ -225,9 +243,9 @@ class ServiceController:
         # Work history must not wait for model/library widgets to bind.
         self.render_jobs(jobs)
         current = health.get("current")
-        self.set_service_state("●  正在处理编辑音频" if health.get("audio_editing") else f"●  正在生成第 {current['index']} 段" if current else
-                               f"●  本地服务在线 · 队列 {health['queue']}" if health['queue'] else "●  本地服务在线", "ready")
-        self.banner.setToolTip(f"{self.banner.text()}\n{self.url} · 队列 {health['queue']} 个任务")
+        self.set_service_state("●  正在处理音频" if health.get("audio_editing") else f"●  生成第 {current['index']} 段" if current else
+                               f"●  在线 · 队列 {health['queue']}" if health['queue'] else "●  本地服务在线", "ready")
+        self.banner.setToolTip(f"{self.banner.text()}\n{self.url} · 队列 {health['queue']} 个任务\n点击查看重新连接与服务日志")
         voice_ids = [(v["id"], v["name"], v.get("model_name")) for v in voices]
         old_ids = [(v["id"], v["name"], v.get("model_name")) for v in self.voices]
         self.voices = voices

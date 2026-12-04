@@ -93,15 +93,15 @@ class DialogueRow(QWidget):
                           "QWidget#dialogueRow[selected=\"true\"] { background: #fbeee4; border-left-color: #d9601f;"
                           " border-bottom-color: #f3e4d8; }")
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 12)
+        layout.setContentsMargins(8, 8, 8, 10)
         layout.setSpacing(8)
         header = QHBoxLayout()
-        header.setSpacing(6)
+        header.setSpacing(4)
         self.drag_handle = DragHandle(self.audio_files, self.drag_title, self, texts=self.audio_texts)
         header.addWidget(self.drag_handle)
         self.name_edit = QLineEdit(entry.get("role_name") or "")
         self.name_edit.setObjectName("dialogueRoleName")
-        self.name_edit.setFixedWidth(132)
+        self.name_edit.setFixedWidth(112)
         self.name_edit.setMaxLength(100)
         self.name_edit.setPlaceholderText(dialogue_id(self.identity))
         self.name_edit.setAccessibleName("角色名称")
@@ -113,7 +113,7 @@ class DialogueRow(QWidget):
         self.name_edit.editingFinished.connect(self.finish_name)
         header.addWidget(self.name_edit)
         self.voice_button = button("", self.choose_voice, "voices", "small")
-        self.voice_button.setMinimumWidth(118)
+        self.voice_button.setMinimumWidth(104)
         self.voice_button.setMaximumWidth(320)
         self.voice_button.setFixedHeight(28)
         self.voice_button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -122,22 +122,26 @@ class DialogueRow(QWidget):
         header.addStretch()
         self.status = ElidedLabel("待生成")
         self.status.setProperty("role", "muted")
-        self.status.setFixedWidth(82)
+        self.status.setFixedWidth(70)
         self.status.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         header.addWidget(self.status)
         self.play_button = button("", lambda: panel.play_requested.emit((self.latest or {}).get("idx", -1)), "play", "icon")
         self.play_button.setToolTip("试听这条对白的最新音频")
-        self.play_button.setFixedSize(30, 28)
+        self.play_button.setAccessibleName("试听这条对白")
+        self.play_button.setProperty("compact", True)
+        self.play_button.setFixedSize(28, 28)
         self.play_button.setEnabled(False)
         header.addWidget(self.play_button)
         self.generate_button = button("", lambda: panel.submit_requested.emit(self.identity), "sparkle", "primary")
-        self.generate_button.setFixedSize(32, 28)
+        self.generate_button.setFixedSize(30, 28)
         self.generate_button.setToolTip("生成这条对白")
         self.generate_button.setAccessibleName("生成这条对白")
         header.addWidget(self.generate_button)
         self.delete_button = button("", lambda: panel.remove_row(self), "trash", "icon")
         self.delete_button.setToolTip("移除这条对白，历史音频保留")
-        self.delete_button.setFixedSize(30, 28)
+        self.delete_button.setAccessibleName("移除这条对白")
+        self.delete_button.setProperty("compact", True)
+        self.delete_button.setFixedSize(28, 28)
         self.delete_button.setIcon(icon("trash", "#a2462e"))
         header.addWidget(self.delete_button)
         layout.addLayout(header)
@@ -326,6 +330,7 @@ class DialogueEditor(QScrollArea):
     play_requested = pyqtSignal(int)
     selection_changed = pyqtSignal(str)
     voice_changed = pyqtSignal(str)
+    undo_requested = pyqtSignal(object, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -430,6 +435,7 @@ class DialogueEditor(QScrollArea):
     def remove_row(self, row):
         was_selected = self.selected_id == row.identity
         index = self.rows.index(row)
+        entry = row.entry()
         self.rows.remove(row)
         self.layout.removeWidget(row)
         row.text.completer.popup().hide()
@@ -439,6 +445,22 @@ class DialogueEditor(QScrollArea):
             self._insert(0, {"id": uuid.uuid4().hex, "text": ""})
         if was_selected:
             self.select(self.rows[min(index, len(self.rows)-1)].identity)
+        self.changed.emit()
+        self.undo_requested.emit(lambda: self.restore_entry(index, entry), "已删除 1 条对白，可撤销。")
+
+    def restore_entry(self, index, entry):
+        if any(row.identity == entry.get("id") for row in self.rows):
+            return
+        if (len(self.rows) == 1 and not self.rows[0].text.toPlainText().strip()
+                and self.rows[0].identity != entry.get("id")):
+            blank = self.rows[0]
+            self.rows.remove(blank)
+            self.layout.removeWidget(blank)
+            blank.hide()
+            blank.deleteLater()
+        row = self._insert(min(index, len(self.rows)), entry)
+        self.select(row.identity)
+        self.reveal(row)
         self.changed.emit()
 
     def entries(self):

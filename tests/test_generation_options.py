@@ -112,6 +112,7 @@ def test_advanced_wheel_scrolls_page_without_editing_focused_controls(tmp_path, 
     controls.runtime_toggle.setChecked(True)
     window.resize(1080, 720)
     window.show()
+    window.choose_creation_mode("article", dirty=False)
     scroll = window.inspector_scroll
     qtbot.waitUntil(lambda: scroll.verticalScrollBar().maximum() > 0)
     fields = controls.generation_controls.fields

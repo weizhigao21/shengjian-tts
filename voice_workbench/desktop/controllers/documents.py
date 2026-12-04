@@ -1,9 +1,11 @@
 """DocumentController responsibilities, composed by the owning Qt widget."""
 from __future__ import annotations
+import json
 from PyQt6.QtCore import QTimer
-from PyQt6.QtWidgets import QInputDialog, QMenu, QPushButton, QTableWidgetItem
+from PyQt6.QtWidgets import QInputDialog, QMenu, QMessageBox, QPushButton, QTableWidgetItem
 from ...subtitles import parse_text
 from ...naming import display_title, work_type
+from ...config import atomic_json
 from datetime import datetime
 from ...ui import icon
 from ..api_client import checked
@@ -152,7 +154,12 @@ class DocumentController:
             self.recent_requested = None
             selected = self.jobs_table.item(row, 0).data(256)
             if selected != self.selected_job:
-                self.save_document()
+                if not self.selected_job and self._has_unsaved_content():
+                    if not self._confirm_unsaved_discard():
+                        return
+                    self._clear_unsaved_draft()
+                elif self.selected_job:
+                    self.save_document()
                 self.document_dirty = False
                 self.clear_autoplay()
                 self.job_data = None
@@ -181,6 +188,8 @@ class DocumentController:
         self.text_edit.restore_mentions(job.get("script_mentions"))
         self.load_editor_state(job)
         self.document_dirty = bool(pending)
+        self._clear_unsaved_draft()
+        self.set_save_status("有未同步修改" if pending else "已保存", "saving" if pending else "saved")
         base = next((v for v in self.voices if v["id"] == job["voice"].get("id") and model_key(v) == model_key(job["voice"])), None)
         base = base or next((v for v in self.voices if job["voice"] and model_key(v) == model_key(job["voice"])), None)
         if base:
@@ -280,6 +289,15 @@ class DocumentController:
         self.show_undo(lambda: self.restore_job(job_id))
         self.poll()
 
+    def show_dialogue_undo(self, action, message):
+        self.statusBar().showMessage(message, 10000)
+        def restore():
+            self.undo_timer.stop()
+            self.undo_button.hide()
+            action()
+            self.statusBar().showMessage("已恢复 1 条对白。", 3500)
+        self.show_undo(restore)
+
     def show_undo(self, action):
         if not hasattr(self, "undo_button"):
             self.undo_button = QPushButton("撤销删除")
@@ -310,17 +328,136 @@ class DocumentController:
         if accepted and name.strip():
             self.call(lambda c: checked(c.patch(f"/jobs/{job['id']}", json={"title": name.strip()})), lambda r: self.poll())
 
+    def set_save_status(self, text, state=""):
+        if not hasattr(self, "save_status"):
+            return
+        self.save_status.setText(text)
+        self.save_status.setVisible(bool(text))
+        if self.save_status.property("state") != state:
+            self.save_status.setProperty("state", state)
+            self.save_status.style().unpolish(self.save_status)
+            self.save_status.style().polish(self.save_status)
+
+    def _has_unsaved_content(self):
+        if self.text_edit.toPlainText().strip():
+            return True
+        if any(row.text.toPlainText().strip() for row in self.dialogue_editor.rows):
+            return True
+        return self.title_edit.text().strip() not in ("", "未命名配音")
+
+    def _confirm_unsaved_discard(self):
+        if self.selected_job or not self._has_unsaved_content():
+            return True
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("未保存的内容")
+        box.setText("当前内容还没有生成作品。")
+        box.setInformativeText("继续会清空编辑区，且不会保留这份草稿。")
+        discard = box.addButton("放弃并继续", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.exec()
+        return box.clickedButton() is discard
+
+    def _clear_unsaved_draft(self):
+        path = self.data_dir / "unsaved-draft.json"
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            self.service_log.append("清理未保存草稿失败：" + str(exc))
+
+    def save_unsaved_draft(self):
+        """Persist a new document before it has a server-side job."""
+        if self.selected_job or self.loading_document:
+            return True
+        path = self.data_dir / "unsaved-draft.json"
+        if not self._has_unsaved_content():
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                self.service_log.append("清理未保存草稿失败：" + str(exc))
+            self.document_dirty = False
+            self.set_save_status("", "")
+            return True
+        try:
+            payload = self.document_payload()
+            payload["saved_at"] = datetime.now().isoformat(timespec="seconds")
+            atomic_json(path, payload)
+        except OSError as exc:
+            self.set_save_status("草稿保存失败 · 请检查数据目录", "error")
+            self.service_log.append("未保存草稿写入失败：" + str(exc))
+            return False
+        self.document_dirty = False
+        self.set_save_status("草稿已保存", "saved")
+        return True
+
+    def restore_unsaved_draft(self):
+        """Restore the local draft for a document that never got a job id."""
+        path = self.data_dir / "unsaved-draft.json"
+        if not path.is_file():
+            return False
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("草稿根节点格式无效")
+            state = data.get("editor_state") or {}
+            if not isinstance(state, dict):
+                raise ValueError("editor_state 格式无效")
+        except (OSError, ValueError, TypeError) as exc:
+            self.service_log.append("恢复未保存草稿失败：" + str(exc))
+            return False
+        article = str(state.get("article_text") or "")
+        entries = state.get("dialogue_entries") or []
+        has_text = bool(article.strip()) or any(
+            isinstance(entry, dict) and str(entry.get("text") or "").strip() for entry in entries)
+        if not has_text and self.title_edit.text().strip() in ("", "未命名配音"):
+            return False
+        self.loading_document = True
+        try:
+            self.title_edit.setText(str(data.get("title") or "未命名配音"))
+            self.text_edit.setPlainText(article)
+            self.text_edit.restore_mentions(state.get("article_mentions"))
+            self.dialogue_editor.load(entries)
+            self.choose_creation_mode(state.get("mode") or "article", dirty=False)
+        except Exception as exc:
+            self.service_log.append("恢复未保存草稿失败：" + str(exc))
+            return False
+        finally:
+            self.loading_document = False
+        self.document_dirty = False
+        self.set_save_status("草稿已恢复", "saved")
+        return True
+
     def document_changed(self, *_):
         if self.loading_document:
             return
         self.document_dirty = True
         if self.selected_job and self.ready:
+            self.set_save_status("保存中…", "saving")
+            self.document_timer.start(650)
+        elif not self.selected_job:
+            self.set_save_status("草稿待保存", "saving")
             self.document_timer.start(650)
 
     def save_document(self):
         self.document_timer.stop()
         self.capture_document_save()
-        if not self.draft_saves.pending or not self.ready or self.document_save_running or self.submitting:
+        if not self.draft_saves.pending:
+            if not self.selected_job:
+                self.save_unsaved_draft()
+                return
+            if not self.ready:
+                if self.document_dirty:
+                    self.set_save_status("未保存 · 等待本地服务", "error")
+                return
+            if not self.document_dirty:
+                self.set_save_status("已保存", "saved")
+            return
+        if not self.ready:
+            if self.selected_job:
+                self.set_save_status("未保存 · 等待本地服务", "error")
+            return
+        if self.document_save_running or self.submitting:
             return
         snapshot = next(iter(self.draft_saves.pending.values()))
         target, body = snapshot.task_id, snapshot.body
@@ -330,6 +467,7 @@ class DocumentController:
             self.draft_saves.acknowledge(snapshot)
             if self.selected_job == target and self.document_payload() == body:
                 self.document_dirty = False
+                self.set_save_status("已保存", "saved")
             if isinstance(_, dict) and _.get("title") and self.selected_job == target and self.title_edit.text().strip() == body["title"]:
                 self.title_edit.blockSignals(True)
                 self.title_edit.setText(_.get("display_title", _["title"]))
@@ -344,6 +482,7 @@ class DocumentController:
             self.draft_saves.retry_later(snapshot)
             if self.selected_job == target:
                 self.document_dirty = True
+                self.set_save_status("保存失败 · 重试中", "error")
             self.statusBar().showMessage("草稿保存失败：" + message, 8000)
             self.document_save_running = False
             callbacks, self.after_save = self.after_save, []
@@ -386,8 +525,15 @@ class DocumentController:
 
     def new_document(self):
         if getattr(self, "submitting", False):
-            return
-        self.save_document()
+            return False
+        unsaved = not self.selected_job and self._has_unsaved_content()
+        if unsaved and not self._confirm_unsaved_discard():
+            return False
+        if self.selected_job:
+            self.save_document()
+        elif unsaved:
+            self.document_timer.stop()
+            self._clear_unsaved_draft()
         self.clear_autoplay()
         self.set_page(0)
         self.selected_job = self.job_data = self.editor_job_id = None
@@ -412,7 +558,9 @@ class DocumentController:
         self.editor_mode = "article"
         self.document_dirty = False
         self.loading_document = False
+        self.set_save_status("", "")
         self.open_creation_home()
+        return True
 
     def update_script_stats(self):
         from ...subtitles import parse_text

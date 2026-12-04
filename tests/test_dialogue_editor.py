@@ -295,3 +295,29 @@ def test_an_unchanged_row_is_not_repainted(qtbot):
     widget.invalidate_records()          # the row pass runs again, the row did not change
     widget.update_records([], {}, True)
     assert painted == []
+
+def test_delete_row_offers_undo_and_restores_the_line(qtbot):
+    widget = panel(qtbot)
+    row = widget.rows[0]
+    row.text.setPlainText("这句删掉还能找回")
+    actions = []
+    widget.undo_requested.connect(lambda action, message: actions.append((action, message)))
+    widget.remove_row(row)
+    assert len(widget.rows) == 1 and widget.rows[0].text.toPlainText() == ""
+    assert actions and "1 条对白" in actions[0][1]
+    actions[0][0]()
+    assert len(widget.rows) == 1
+    assert widget.rows[0].text.toPlainText() == "这句删掉还能找回"
+
+
+def test_dialogue_row_fits_the_1080_viewport(qtbot):
+    widget = panel(qtbot)
+    widget.resize(472, 500)
+    widget.show()
+    qtbot.wait(30)
+    row = widget.rows[0]
+    for control in (row.name_edit, row.voice_button, row.status,
+                    row.play_button, row.generate_button, row.delete_button):
+        point = control.mapTo(widget.viewport(), control.rect().topLeft())
+        assert point.x() >= 0
+        assert point.x() + control.width() <= widget.viewport().width()

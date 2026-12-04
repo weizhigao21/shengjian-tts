@@ -104,7 +104,13 @@ class SettingsPanel(ModelSettings, EngineSettings, AudioSettings, PreferencesSet
         self.refresh()
 
     def refresh(self, *_):
-        if not self.isVisible() or not self.owner.ready or self.loading or self.deleting:
+        if not self.isVisible():
+            return
+        if not self.owner.ready:
+            if self.pages.currentIndex() in (0, 4):
+                self.show_offline()
+            return
+        if self.loading or self.deleting:
             return
         from ..api_client import checked
         section = self.pages.currentIndex()

@@ -1,6 +1,6 @@
 """GenerationLayout responsibilities, composed by the owning Qt widget."""
 from __future__ import annotations
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
     QComboBox, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QScrollArea, QSizePolicy, QStackedWidget, QWidget,
 )
@@ -60,13 +60,19 @@ class GenerationLayout:
         self.dialogue_editor.play_requested.connect(self.play_dialogue_entry)
         self.dialogue_editor.selection_changed.connect(self.select_dialogue_entry)
         self.dialogue_editor.voice_changed.connect(self.dialogue_voice_changed)
+        self.dialogue_editor.undo_requested.connect(self.show_dialogue_undo)
         self.editor_stack.addWidget(self.dialogue_editor)
         editor.addWidget(self.editor_stack, 1)
         footer = QHBoxLayout()
         self.script_stats = label("0 字  ·  0 个片段", "muted")
         footer.addWidget(self.script_stats)
         footer.addStretch()
-        self.format_hint = label("TXT · LRC · SRT · VTT", "eyebrow")
+        self.save_status = label("", "muted")
+        self.save_status.setObjectName("saveStatus")
+        self.save_status.hide()
+        footer.addWidget(self.save_status)
+        footer.addSpacing(12)
+        self.format_hint = label("可导出：TXT · LRC · SRT · VTT", "eyebrow")
         footer.addWidget(self.format_hint)
         editor.addLayout(footer)
         doc.addWidget(writing, 1)
@@ -82,7 +88,7 @@ class GenerationLayout:
         self.inspector_scroll = inspector_scroll
         inspector_scroll.setWidgetResizable(True)
         inspector_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        inspector_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        inspector_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         inspector_scroll.verticalScrollBar().setStyleSheet(
             "QScrollBar::handle:vertical:disabled { background: transparent; }")
         inspector_body = QWidget()
@@ -90,6 +96,13 @@ class GenerationLayout:
         side = QVBoxLayout(inspector_body)
         side.setContentsMargins(18, 16, 18, 16)
         side.setSpacing(8)
+        scroll_bar = inspector_scroll.verticalScrollBar()
+        def sync_scrollbar_gutter(*_):
+            # Keep field widths stable when an as-needed scrollbar appears/disappears.
+            gutter = 0 if scroll_bar.maximum() > 0 else scroll_bar.sizeHint().width()
+            side.setContentsMargins(18, 16, 18 + gutter, 16)
+        scroll_bar.rangeChanged.connect(sync_scrollbar_gutter)
+        QTimer.singleShot(0, sync_scrollbar_gutter)
         side.addWidget(label("生成设置", "groupTitle"))
         side.addSpacing(2)
         side.addWidget(label("模型", "muted"))
@@ -129,7 +142,7 @@ class GenerationLayout:
         self.voice_summary.setProperty("role", "hint")
         side.addWidget(self.voice_summary)
         self.voice_summary.hide()
-        self.save_generation_button = button("保存声音预设", self.save_generation_voice, "check", "ghost")
+        self.save_generation_button = button("保存为预设", self.save_generation_voice, "check", "ghost")
         self.save_generation_button.setFixedHeight(32)
         self.save_generation_button.setEnabled(False)
         side.addStretch()

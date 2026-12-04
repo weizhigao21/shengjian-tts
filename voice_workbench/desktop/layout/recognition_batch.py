@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import Qt, QEvent, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QGuiApplication
 from PyQt6.QtMultimedia import QMediaPlayer
 from PyQt6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFrame,
@@ -34,6 +34,7 @@ class SubtitlePreview(QPlainTextEdit):
         self._ranges = []
         super().__init__()
         self.setReadOnly(True)
+        self.setAccessibleName("字幕预览，方向键选择行，回车播放")
         self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
         if text:
             self.setPlainText(text)
@@ -98,6 +99,15 @@ class SubtitlePreview(QPlainTextEdit):
         line = self.line_at(self.cursorForPosition(event.position().toPoint()).position())
         if line is not None:
             self.lineClicked.emit(line)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            line = self.line_at(self.textCursor().position())
+            if line is not None:
+                self.lineClicked.emit(line)
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
 
 class BatchRecognitionPanel(QWidget):
@@ -211,7 +221,8 @@ class BatchRecognitionPanel(QWidget):
             "QFrame#batchDrop { background: #fffdfa; border: 1px dashed #d8d1c6;"
             " border-radius: 12px; }")
         self.drop_panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.drop_panel.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.drop_panel.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.drop_panel.setAccessibleName("添加要批量识别的音频或视频")
         drop_layout = QVBoxLayout(self.drop_panel)
         drop_layout.setContentsMargins(24, 24, 24, 24)
         drop_layout.setSpacing(6)
@@ -223,11 +234,17 @@ class BatchRecognitionPanel(QWidget):
         drop_title = label("把音频或视频拖到这里", "groupTitle")
         drop_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         drop_layout.addWidget(drop_title)
-        drop_hint = label("或点击上方「添加音视频」，添加后点「开始识别」", "hint")
+        drop_hint = label("也可以点击下方按钮选择文件，添加后点「开始识别」", "hint")
         drop_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         drop_hint.setWordWrap(True)
         drop_layout.addWidget(drop_hint)
+        drop_layout.addSpacing(8)
+        self.drop_button = button("选择文件", self.add_files, "plus", "primary")
+        self.drop_button.setFixedHeight(34)
+        drop_layout.addWidget(self.drop_button, alignment=Qt.AlignmentFlag.AlignCenter)
         drop_layout.addStretch(1)
+        for target in (self.drop_panel, self.drop_icon, drop_title, drop_hint):
+            target.installEventFilter(self)
 
         self.queue = QStackedWidget()
         self.queue.addWidget(self.table)
@@ -452,6 +469,15 @@ class BatchRecognitionPanel(QWidget):
         if not mime.hasUrls():
             return []
         return [url.toLocalFile() for url in mime.urls() if url.isLocalFile()]
+
+    def eventFilter(self, watched, event):
+        if (watched in (self.drop_panel, self.drop_icon)
+                or (watched.parent() is self.drop_panel and watched is not self.drop_button)) \
+                and event.type() == QEvent.Type.MouseButtonRelease \
+                and event.button() == Qt.MouseButton.LeftButton:
+            self.add_files()
+            return True
+        return super().eventFilter(watched, event)
 
     def dragEnterEvent(self, event):
         paths = self.dropped_paths(event.mimeData())

@@ -125,6 +125,7 @@ def test_mode_buttons_stay_in_place_across_validation_and_scrollbar_changes(tmp_
         monkeypatch.setattr(window, "call", immediate)
         window.poll()
         window.refresh_generation_models(voice["id"])
+        window.choose_creation_mode("article", dirty=False)
         window.text_edit.setPlainText("测试生成方式切换")
         window.resize(1080, height)
         window.show()

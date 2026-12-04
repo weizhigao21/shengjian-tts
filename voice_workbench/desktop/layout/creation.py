@@ -21,6 +21,11 @@ class CreationCard(QAbstractButton):
         self.setAccessibleName(name)
         self.setToolTip(description.replace("\n", " "))
 
+    def set_description(self, description):
+        self.description = description
+        self.setToolTip(description.replace("\n", " "))
+        self.update()
+
     def text(self):
         return self.name + "\n" + self.description
 

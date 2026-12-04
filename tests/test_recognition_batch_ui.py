@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import QLabel
 
 from voice_workbench.gui import Window
 from voice_workbench.desktop.components.recognition_batch import BatchRecognitionDialog
+from voice_workbench.desktop.layout.recognition_batch import SubtitlePreview
 from voice_workbench.desktop.components.recognition_translation import TranslationDialog
 from voice_workbench.desktop.components.translation_knowledge import TranslationKnowledgeDialog
 
@@ -647,3 +648,29 @@ def test_batch_page_fetches_recognition_options_itself(qtbot, tmp_path, monkeypa
     window.open_batch_recognition()
     assert len(calls) == 1
     window.close()
+
+def test_batch_empty_area_click_opens_the_picker(qtbot, tmp_path, monkeypatch):
+    window = Window(18901, tmp_path, autostart=False)
+    qtbot.addWidget(window)
+    window.show()
+    window.open_creation_home()
+    window.creation_choices["recognition_batch"].click()
+    panel = window.batch_recognition
+    calls = []
+    monkeypatch.setattr(panel, "add_files", lambda: calls.append(True))
+    qtbot.mouseClick(panel.drop_panel, Qt.MouseButton.LeftButton)
+    assert calls and panel.drop_button.text() == "选择文件"
+    window.close()
+
+
+def test_subtitle_preview_plays_the_line_under_the_cursor_with_enter(qtbot):
+    preview = SubtitlePreview()
+    qtbot.addWidget(preview)
+    preview.set_subtitle_text("1\n00:00:00,000 --> 00:00:01,000\n第一行\n\n2\n00:00:01,000 --> 00:00:02,000\n第二行")
+    preview.show()
+    preview.setFocus()
+    played = []
+    preview.lineClicked.connect(played.append)
+    qtbot.keyClick(preview, Qt.Key.Key_Return)
+    assert played and played[0]["index"] == 1
+    preview.close()

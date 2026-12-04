@@ -810,6 +810,9 @@ QLabel[role="section"] { font-size:13px; font-weight:600; }
 QLabel[role="groupTitle"] { font-size:13px; font-weight:600; color:#6f6b64; padding-left:1px; }
 QLabel[role="eyebrow"] { font-size:10px; color:#9a948a; }
 QLabel[role="muted"] { color:#6f6b64; font-size:12px; }
+QLabel#saveStatus { color:#8b8479; font-size:11px; }
+QLabel#saveStatus[state="saving"] { color:#b08a4f; }
+QLabel#saveStatus[state="error"] { color:#a2462e; }
 QLabel[role="hint"] { color:#6f6b64; font-size:12px; }
 QLabel[role="crumb"] { color:#9a948a; font-size:12px; }
 QLabel[role="dialogTitle"] { font-size:19px; font-weight:600; }
@@ -822,7 +825,9 @@ QLabel[role="error"] { padding:10px 12px; background:#fbece6; border-radius:8px;
 QLabel#appVersion { font-family:Consolas; font-size:11px; color:#9a948a; }
 QLabel[role="mono"] { font-family:Consolas; font-size:11px; color:#9a948a; }
 QLabel#jobsEmpty { color:#8b8479; border:1px dashed #ddd6ca; border-radius:8px; padding:12px; font-size:11px; }
-QLabel#banner { background:transparent; color:#6f6b64; font-size:11px; }
+QLabel#banner { background:transparent; color:#6f6b64; font-size:12px; }
+QLabel#banner:hover { color:#1c1b19; }
+QLabel#banner:focus { border:1px solid #e7b28d; border-radius:4px; }
 QLabel#banner[state="ready"] { color:#4f7351; }
 QLabel#banner[state="failed"] { color:#a5432b; }
 QLabel#inferenceStatus { background:transparent; font-size:11px; color:#8b8479; }
@@ -856,6 +861,7 @@ QPushButton[kind="small"] { padding:4px 9px; min-height:16px; font-size:12px; ba
 QPushButton[kind="recording"] { padding:4px 9px; min-height:16px; font-size:12px; background:#fbeee4; border-color:#e3b596; color:#b04f22; font-weight:600; }
 QPushButton[kind="recording"]:hover { background:#f7e4d6; }
 QPushButton[kind="icon"] { border:0; background:transparent; padding:5px; min-width:28px; min-height:28px; border-radius:7px; }
+QPushButton[kind="icon"][compact="true"] { padding:2px; min-width:24px; min-height:24px; }
 QPushButton[kind="icon"]:hover { background:#f6f3ee; }
 QPushButton[kind="icon"]:pressed { background:#efeae1; }
 QPushButton[kind="referenceChoice"] { text-align:left; background:#ffffff; padding:6px 10px; }

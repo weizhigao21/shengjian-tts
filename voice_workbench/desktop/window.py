@@ -90,6 +90,10 @@ class Window(CreationController, DocumentController, GenerationController, Playb
         if self.draft_saves.load_error:
             self.service_log.append("本地待存草稿读取失败，请检查 pending-drafts.json：" + self.draft_saves.load_error)
         self.load_saved_jobs()
+        restored = self.restore_unsaved_draft()
+        self.open_creation_home()
+        if restored:
+            self.statusBar().showMessage("已恢复上次未保存的草稿，可从「继续当前作品」回到编辑。", 7000)
         self.register_float_hotkey()
         self.reference_player.playbackStateChanged.connect(self.update_reference_icon)
         self.reference_player.errorOccurred.connect(self.reference_playback_error)
@@ -151,6 +155,8 @@ class Window(CreationController, DocumentController, GenerationController, Playb
         dialog.exec()
 
     def closeEvent(self, event):
+        if not self.selected_job:
+            self.save_unsaved_draft()
         self.capture_document_save()
         self.audio_editor.controller.capture_save()
         if self.submitting and self.workers:

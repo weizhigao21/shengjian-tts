@@ -96,6 +96,17 @@ class ModelSettings(ModelTransfers):
         layout.addStretch()
         self.pages.addWidget(self.models_scroll)
 
+    def show_offline(self):
+        if self.model_data is None:
+            self.installed_label.setText("已下载 · 服务未连接")
+            self.catalog_label.setText("可下载 · 服务未连接")
+            self.model_scan_notice.setText("本地服务未连接。连接后可读取已下载模型和可下载目录。")
+            self.installed_table.hide()
+            self.catalog_table.hide()
+        else:
+            self.model_scan_notice.setText("本地服务未连接 · 下面是上次读取的模型列表。")
+        self.model_scan_button.setEnabled(False)
+
     def render_models(self, *_):
         if self.model_data is None:
             return

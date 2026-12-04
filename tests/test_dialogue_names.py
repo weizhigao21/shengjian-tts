@@ -75,7 +75,7 @@ def test_duplicate_role_names_do_not_merge_histories_or_generation_scopes(enviro
 
 def test_generation_actions_are_icons_with_correct_hints(environment):
     window, client, runner, first, second = environment
-    assert first.generate_button.text() == '' and first.generate_button.width() == 32
+    assert first.generate_button.text() == '' and first.generate_button.width() == 30
     assert first.generate_button.toolTip() == first.generate_button.accessibleName() == '生成这条对白'
     first.generate_button.click()
     wait_job(client, window.selected_job)

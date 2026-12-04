@@ -121,6 +121,7 @@ class RecognitionPanel(QWidget):
         self.lines.setUniformItemSizes(False)
         self.lines.setAlternatingRowColors(False)
         self.lines.itemClicked.connect(lambda item: self.controller.play_line(self.lines.row(item)))
+        self.lines.itemActivated.connect(lambda item: self.controller.play_line(self.lines.row(item)))
         self.lines.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.lines.customContextMenuRequested.connect(
             lambda position: self.controller.reference_context_menu(self.lines, position))
@@ -134,6 +135,8 @@ class RecognitionPanel(QWidget):
         self.translated_lines.setUniformItemSizes(False)
         self.translated_lines.setAlternatingRowColors(False)
         self.translated_lines.itemClicked.connect(
+            lambda item: self.controller.play_line(self.translated_lines.row(item)))
+        self.translated_lines.itemActivated.connect(
             lambda item: self.controller.play_line(self.translated_lines.row(item)))
         self.translated_lines.setToolTip("译文；点击播放对应行。原文和时间码不会改变。")
         self.translated_lines.hide()

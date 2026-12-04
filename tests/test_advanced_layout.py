@@ -23,6 +23,8 @@ def test_advanced_toggle_keeps_inspector_controls_in_place(tmp_path, qtbot, qapp
         "reference_text": "你好，欢迎来到这里"})
     window.show()
     qtbot.wait(20)
+    window.choose_creation_mode("article", dirty=False)
+    qtbot.wait(20)
     def positions():
         detail = window.model_controls.description if mode == "design" else window.model_controls.reference_text
         return tuple((w.mapTo(window, QPoint()).x(), w.mapTo(window, QPoint()).y(), w.width(), w.height()) for w in (

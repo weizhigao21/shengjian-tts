@@ -165,10 +165,12 @@ class Ticket(QFrame):
             layout.addWidget(button("使用", lambda: owner.use_library_voice(item), kind="small"))
         edit = button("", lambda: owner.edit_reference(item) if reference else owner.edit_library_voice(item), "pen", "icon")
         edit.setToolTip("编辑参考声音" if reference else "编辑声音预设")
+        edit.setAccessibleName("编辑参考声音" if reference else "编辑声音预设")
         edit.setFixedSize(32, 32)
         layout.addWidget(edit)
         remove = button("", lambda: owner.delete_reference(item) if reference else owner.delete_library_voice(item), "trash", "icon")
         remove.setToolTip("删除")
+        remove.setAccessibleName("删除参考声音" if reference else "删除声音预设")
         remove.setFixedSize(32, 32)
         layout.addWidget(remove)
         stamp = QWidget()
@@ -275,7 +277,7 @@ class LibraryPanel(QWidget):
         self.scroll.setWidget(self.body)
         content.addWidget(self.scroll, 1)
         foot = QHBoxLayout()
-        foot.addWidget(label("点击唱片试听，选择「使用」即可开始创作。", "hint"), 1)
+        foot.addWidget(label("点击卡片试听；声音预设选择「使用」开始创作，参考声音用于克隆。", "hint"), 1)
         foot.addWidget(button("导入 yovoice 资产", owner.import_yovoice_assets, "import", "ghost"))
         content.addLayout(foot)
         self.tickets = []
@@ -301,6 +303,7 @@ class LibraryPanel(QWidget):
                 item.widget().deleteLater()
         self.tickets = []
         source = self.owner.references if self.page == "references" else sorted([v for v in self.owner.voices if not v.get("is_template")], key=lambda v: v["backend"] == "windows_sapi")
+        self.new_button.setVisible(self.page == "presets" and bool(source))
         query = self.search.text().strip().casefold()
         items = [v for v in source if query in " ".join(str(v.get(key, "")) for key in ("name", "family", "reference_text", "voice_description")).casefold()]
         self.count.setText(f"{len(items)} 个声音")
