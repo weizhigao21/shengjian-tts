@@ -237,7 +237,9 @@ class Manager(BatchExecution, InferenceTelemetry):
                 self._interrupt_active(job_id, generation)
             keep = []
             if not paused and hub is not None:
-                keep = hub.dispatched_items().get(str(job_id), [])
+                # 只按住「现在真有人在算」的段：历史任务占过的 idx 早就没人管了，
+                # 拿它们当 keep 会把恢复变成永久暂停。
+                keep = hub.active_items().get(str(job_id), [])
             self.store.pause_generation(job_id, generation, paused, keep_paused=keep)
             self.wake.set()
 
@@ -268,7 +270,7 @@ class Manager(BatchExecution, InferenceTelemetry):
                 self.store.purge_hidden(job_id)
                 continue
             released += self.store.release_orphan_pauses(
-                hub.dispatched_items() if hub is not None else None, jobs=[job_id])
+                hub.active_items() if hub is not None else None, jobs=[job_id])
         if released:
             print(f"[dispatch] {released} 段因派活任务丢弃而还给本地队列", flush=True)
             self.wake.set()
@@ -283,7 +285,7 @@ class Manager(BatchExecution, InferenceTelemetry):
         hub = getattr(getattr(self, "handoff", None), "hub", None)
         try:
             released = self.store.release_orphan_pauses(
-                hub.dispatched_items() if hub is not None else None)
+                hub.active_items() if hub is not None else None)
         except Exception as exc:               # noqa: BLE001 - 兜底失败不能拦住启动
             print(f"[dispatch] 核对派活暂停失败：{exc}", flush=True)
             return 0
@@ -344,7 +346,7 @@ class Manager(BatchExecution, InferenceTelemetry):
             if paused and hard:
                 for job_id in hidden:
                     self._interrupt_active(job_id)
-            keep = {} if paused or hub is None else hub.dispatched_items()
+            keep = {} if paused or hub is None else hub.active_items()
             still = set() if paused or hub is None else {
                 job for job in getattr(hub, "paused_jobs", set()) if job in hidden}
             self.store.pause_hidden(paused, keep_paused=keep, keep_jobs=still)
@@ -366,7 +368,7 @@ class Manager(BatchExecution, InferenceTelemetry):
         if job is None:
             return {"dispatched": False, "paused": bool(self.batches_paused)}
         hub = getattr(getattr(self, "handoff", None), "hub", None)
-        dispatched = bool(hub and hub.dispatched_items().get(job_id))
+        dispatched = bool(hub and hub.active_items().get(job_id))
         paused = bool(self.batches_paused) or (
             hub is not None and job_id in getattr(hub, "paused_jobs", set()))
         if not dispatched:

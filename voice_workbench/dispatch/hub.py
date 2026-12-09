@@ -661,13 +661,37 @@ class MasterHub:
             return union
 
     def dispatched_items(self):
-        """池子里每个作品占着哪些片段：清空池子时按它把片段还给本地队列。"""
+        """池子里每个作品**曾经**占过哪些片段（含已完成/已取消的任务）。
+
+        给「清空池子」用：清空前抓一份快照，清空中无论任务本来是什么状态，
+        这些片段都要还给本地队列，所以这里不筛状态。
+        """
         with self.lock:
             mapping = {}
             for task in self.tasks.values():
                 job = str(task.get("job") or "")
                 if not job:
                     continue        # 自测任务不挂在作品上，无可归还
+                idxs = mapping.setdefault(job, set())
+                idxs.update(int(item["idx"]) for item in task.get("items") or [])
+            return {job: sorted(idxs) for job, idxs in mapping.items()}
+
+    def active_items(self):
+        """池子里**当前还在占着**哪些片段：只算排队中/正在跑的任务。
+
+        和 `dispatched_items()` 的区别很关键。账本里留着历史任务（done /
+        cancelled），它们已经不占任何东西了；拿全量去判断「这一条有没有人
+        认领」，会把每个曾经派过的片段都算成有人管——于是启动核对永远释放
+        不出东西，片段继续卡在「派活暂停」。
+        """
+        with self.lock:
+            mapping = {}
+            for task in self.tasks.values():
+                if task["state"] not in (p.QUEUED, p.RUNNING):
+                    continue
+                job = str(task.get("job") or "")
+                if not job:
+                    continue
                 idxs = mapping.setdefault(job, set())
                 idxs.update(int(item["idx"]) for item in task.get("items") or [])
             return {job: sorted(idxs) for job, idxs in mapping.items()}

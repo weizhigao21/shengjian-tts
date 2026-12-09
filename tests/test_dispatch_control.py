@@ -39,6 +39,9 @@ class FakeHub:
     def dispatched_items(self):
         return {"job-1": [1]}
 
+    def active_items(self):
+        return {"job-1": [1]}
+
 
 def test_runtime_cancel_delegates_to_manager_cancel():
     manager = FakeManager()
@@ -122,6 +125,49 @@ def test_a_dispatch_pause_is_released_once_the_pool_has_nothing_left(tmp_path):
     assert store.next(job) is not None, "放开之后本地队列必须真的能捡到活"
 
 
+def test_reconcile_releases_segments_whose_tasks_all_ended(tmp_path):
+    """账本里全是历史任务（done/cancelled）时，启动核对必须把片段还给本地。
+
+    真实数据里卡住 5000 多段的直接原因：`dispatched_items()` 把历史任务也算成
+    「有人占着」，于是核对永远释放 0 条。
+    """
+    store = Store(tmp_path)
+    job = store.create("作品", {"id": "voice-1"}, "fp-1", [{"text": "一"}, {"text": "二"}])
+    store.pause_segments(job, [1, 2], True)
+    hub = MasterHub(tmp_path / "dispatch")
+    hub.plan("作品", "voice-1", None, [{"idx": 1, "text": "一"}], job=job)
+    task = hub.claim("slave-a", "A")
+    hub.cancel_task(task["id"])
+
+    manager = object.__new__(Manager)
+    manager.store = store
+    manager.lock = threading.RLock()
+    manager.wake = threading.Event()
+    manager.handoff = SimpleNamespace(hub=hub)
+
+    assert manager.reconcile_paused() == 2
+    assert [item["queue_paused"] for item in store.get(job)["segments"]] == [0, 0]
+    assert store.next(job) is not None
+
+
+def test_reconcile_keeps_segments_a_live_task_still_covers(tmp_path):
+    """还在池子里排队的段不能放开：否则本地和从机会同时算同一段。"""
+    store = Store(tmp_path)
+    job = store.create("作品", {"id": "voice-1"}, "fp-1", [{"text": "一"}, {"text": "二"}])
+    store.pause_segments(job, [1, 2], True)
+    hub = MasterHub(tmp_path / "dispatch")
+    hub.plan("作品", "voice-1", None, [{"idx": 1, "text": "一"}], job=job)
+
+    manager = object.__new__(Manager)
+    manager.store = store
+    manager.lock = threading.RLock()
+    manager.wake = threading.Event()
+    manager.handoff = SimpleNamespace(hub=hub)
+
+    assert manager.reconcile_paused() == 1
+    assert [item["queue_paused"] for item in store.get(job)["segments"]] == [1, 0]
+
+
 def test_manager_pause_wires_hub_and_local_queue(tmp_path):
     store = Store(tmp_path)
     job = store.create("作品", {"id": "voice-1"}, "fp-1",
@@ -133,6 +179,7 @@ def test_manager_pause_wires_hub_and_local_queue(tmp_path):
     manager.wake = threading.Event()
     manager.handoff = SimpleNamespace(hub=hub)
     hub.dispatched_items = lambda: {job: [1]}
+    hub.active_items = lambda: {job: [1]}
 
     manager.pause(job, 1, True, hard=True)
     assert ("pause", job, True) in hub.calls
@@ -238,7 +285,7 @@ def test_batch_view_reports_pause_for_a_local_single_item_batch(tmp_path):
     manager.store = store
     manager.batches_paused = False
     manager.handoff = SimpleNamespace(hub=SimpleNamespace(
-        dispatched_items=lambda: {}, paused_jobs={job}))
+        dispatched_items=lambda: {}, active_items=lambda: {}, paused_jobs={job}))
 
     assert manager.batch_pause_state(job) == {"dispatched": False, "paused": True}
 

@@ -621,6 +621,11 @@ class Store:
                 self.db.execute(
                     """UPDATE segments SET queue_paused=0, pause_reason=NULL
                        WHERE job_id=? AND idx=? AND status='queued'""", (job_id, idx))
+            # 已经结束的段（done / cancelled）还挂着暂停标记是纯死状态：不会再被
+            # 取活，却会和「还有多少段被按住」对不上账。顺手清掉。
+            self.db.execute(
+                """UPDATE segments SET queue_paused=0, pause_reason=NULL
+                   WHERE queue_paused=1 AND status IN ('done','cancelled')""")
             return len(released)
 
     def generation_progress(self, job_id, generation, pending=False):

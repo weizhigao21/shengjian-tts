@@ -279,6 +279,18 @@ def test_store_status_is_reported_for_diagnostics(tmp_path):
 # -- 多进程：账本就是队列，不需要「谁是主」 --------------------------------
 
 
+def test_active_items_ignores_tasks_that_already_ended(tmp_path):
+    """「还有人占着这一段吗」只能看排队中/正在跑的任务，历史任务不算。"""
+    hub = MasterHub(tmp_path / "dispatch")
+    hub.plan("作品", "voice-1", None, [{"idx": 1, "text": "一"}, {"idx": 2, "text": "二"}],
+             chunk=1, job="job-1")
+    first = hub.claim("slave-a", "STUDIO")
+    hub.cancel_task(first["id"])                 # 历史：已取消，已经不占任何片段
+
+    assert hub.dispatched_items() == {"job-1": [1, 2]}, "清空池子用的快照要含历史"
+    assert hub.active_items() == {"job-1": [2]}, "已取消的 1 号任务不能再算成「有人认领」"
+
+
 def test_clearing_the_pool_empties_the_ledger_and_announces_the_jobs(tmp_path):
     """界面上的「清空池子」：池子回到零，账本也一起清，并把作品号交给本地队列放行。"""
     hub = MasterHub(tmp_path / "dispatch")
