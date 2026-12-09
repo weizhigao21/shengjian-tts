@@ -243,9 +243,11 @@ class ServiceController:
         # Work history must not wait for model/library widgets to bind.
         self.render_jobs(jobs)
         current = health.get("current")
+        # 「队列 N」是未完成的**作品**数（jobs 里 queued/running 的条数），
+        # 不是段数、也不是正在跑的个数——写清楚，免得看着像卡了 N 个任务。
         self.set_service_state("●  正在处理音频" if health.get("audio_editing") else f"●  生成第 {current['index']} 段" if current else
-                               f"●  在线 · 队列 {health['queue']}" if health['queue'] else "●  本地服务在线", "ready")
-        self.banner.setToolTip(f"{self.banner.text()}\n{self.url} · 队列 {health['queue']} 个任务\n点击查看重新连接与服务日志")
+                               f"●  在线 · 队列 {health['queue']} 个作品" if health['queue'] else "●  本地服务在线", "ready")
+        self.banner.setToolTip(f"{self.banner.text()}\n{self.url} · 未完成作品 {health['queue']} 个（排队中与在算的都算）\n点击查看重新连接与服务日志")
         voice_ids = [(v["id"], v["name"], v.get("model_name")) for v in voices]
         old_ids = [(v["id"], v["name"], v.get("model_name")) for v in self.voices]
         self.voices = voices
