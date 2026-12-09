@@ -64,3 +64,36 @@ def test_hidden_job_still_generates_and_feeds_the_queue(tmp_path):
     row = manager.store.get(job)
     assert row["status"] == "done" and row["segments"][0]["audio"]
     assert manager.store.pending() is False
+
+
+def test_read_recent_hides_dispatched_jobs(tmp_path):
+    """桌面「最近作品」走的是 Store.read_recent，不是 Store.list。
+
+    这里漏掉 dispatch_hidden 时，派活任务会占满 100 条窗口，把真正的作品挤掉。
+    """
+    manager = RecordingManager(tmp_path)
+    hidden = ManagerRuntime(manager).submit("派活", "voice-1", None, ["一"])
+    visible = manager.store.create("正常作品", {"id": "voice-1"}, "fp-1", [{"text": "二"}])
+
+    recent = Store.read_recent(tmp_path)
+    assert [item["id"] for item in recent] == [visible]
+    assert hidden not in [item["id"] for item in recent]
+
+
+def test_audio_library_hides_dispatched_audio(tmp_path):
+    """隐藏任务的声音也不该出现在音频库；缓存仍由 segments 保留。"""
+    manager = RecordingManager(tmp_path)
+    ManagerRuntime(manager).submit("派活", "voice-1", None, ["一"])
+    visible = manager.store.create("正常作品", {"id": "voice-1"}, "fp-1", [{"text": "二"}])
+    _, claimed = manager.store.next(visible)
+    path = tmp_path / "audio" / f"{visible[:8]}-{claimed['idx']}.wav"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(b"\x01\x00" * 3200)
+    manager.store.finish(visible, claimed["idx"], audio=path.name, duration=0.2)
+
+    records = manager.store.generated_audio()
+    assert {record["job_id"] for record in records} == {visible}

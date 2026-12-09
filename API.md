@@ -41,7 +41,10 @@
 | `POST /jobs/{id}/retry`、`POST /jobs/{id}/cancel` | 重试失败片段、取消生成 |
 | `POST /jobs/{id}/generations/{generation}/cancel` | 取消指定批次 |
 | `GET /jobs/{id}/generations/{generation}/progress` | 批次总数、完成数与已结束片段的轻量进度，不返回声音配置快照 |
-| `POST /jobs/{id}/generations/{generation}/pause`、`POST /jobs/{id}/generations/{generation}/resume` | 暂停 / 恢复指定批次的后续调度，正在生成的片段继续完成 |
+| `POST /jobs/{id}/generations/{generation}/pause`、`POST /jobs/{id}/generations/{generation}/resume` | 暂停 / 恢复指定批次；暂停默认撤回任务池里在跑的批并停到执行端，`pause?hard=false` 可让当前批跑完；已派发到任务池的段同步暂停 |
+| `POST /inference/batches`、`GET /inference/batches/{id}` | 对外批量推理：提交一批文本、查询一个 batch_id 的状态与逐条音频 |
+| `POST /inference/batches/{id}/pause`、`POST /inference/batches/{id}/resume`、`POST /inference/batches/{id}/cancel` | 按请求暂停 / 恢复 / 取消批量推理，取消会真正停止当前推理 |
+| `POST /inference/batches/{id}/wait`、`GET /inference/batches/{id}/items/{index}/audio` | 等批次到终态（或超时）、直接下载某一条音频 |
 | `GET /audio/{filename}`、`GET /logs/{id}/{index}` | 普通生成音频、错误详情 |
 | `GET /generated-audio`、`POST /generated-audio/delete` | 查询与批量删除生成音频 |
 | `GET /audio-editor/options`、`POST /audio-editor/models` | 编辑可用模型 / 参考声音与本地 Vevo2 GGUF 导入 |
@@ -89,6 +92,34 @@ v0.7.51 起，`POST /models/runtime/download` 和 `/models/runtime/upgrade` 可�
 `GET /models` 的 `engine.download_source` 返回保存的来源，`download_sources` 列出可用来源；活动选项的 `source` 是本次选择，`active_source` 是当前尝试的具体来源，`source_errors` 保存本个安装包先前来源的失败原因。自动模式遇到网络、响应范围 / 大小或 SHA-256 校验失败时换源；手动来源失败不自动切换，取消 / 暂停不触发换源。官方目录、大小和校验值不经过镜像改写；检查更新仍通过 GitHub 官方 API。下载来源仅影响引擎安装包，与模型下载来源独立。
 
 新服务在 `/health.capabilities` 中声明 `engine_download_sources`。新桌面端连接旧服务时提示关闭旧窗口和独立服务后重新启动，避免镜像选择被旧接口忽略。
+
+## 对外批量推理
+
+其他程序不需要创建作品，也不需要理解 generation 或任务池，直接按“一批文本进、一个 batch_id 出”调用：
+
+```json
+POST /inference/batches
+{
+  "voice_id": "default",
+  "title": "批量推理",
+  "items": [
+    {"id": "line-1", "text": "第一句"},
+    {"id": "line-2", "text": "第二句"}
+  ],
+  "overrides": null,
+  "priority": 0
+}
+```
+
+返回 202，body 包含 `batch_id`、`status`、`paused`、`total`、`completed`、`failed` 和 `items`。`items[].id` 优先取请求里的 `id`，缺省用段序号；`audio_url` 在完成后可直接 `GET`，或用 `GET /inference/batches/{id}/items/{index}/audio` 下载。
+
+- `GET /inference/batches/{id}`：当前状态与逐条进度。
+- `POST /inference/batches/{id}/pause`：默认撤回在跑的批并停到执行端；`?hard=false` 只停新条目，当前批跑完。
+- `POST /inference/batches/{id}/resume`：恢复派发；仍被任务池占着的片段不会回到本地重复计算。
+- `POST /inference/batches/{id}/cancel`：取消排队项并中止当前批，`Manager.cancel` 会 interrupt 批处理进程，GPU 不再继续算。
+- `POST /inference/batches/{id}/wait?timeout=30`：等终态或超时，返回 `timed_out`。
+
+这些任务带 `dispatch_hidden`，不会出现在“最近作品”或音频库；如果开启了 `dispatch.auto` 且连接开着，提交后会直接进入任务池，否则留在本机队列。任务结束后音频仍按内容寻址写入缓存，重复文本可直接命中。
 
 ## 高级参数预设
 

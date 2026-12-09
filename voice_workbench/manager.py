@@ -184,16 +184,62 @@ class Manager(BatchExecution, InferenceTelemetry):
         from .dispatch.auto import resume_dispatched
         return resume_dispatched(self, mapping)
 
+    def _interrupt_active(self, job_id, generation=None):
+        """停掉本机正在跑的匹配批次；调用方持有 self.lock。"""
+        for slot, active in (getattr(self, "active", None) or {}).items():
+            if active["job_id"] == job_id and (generation is None or active["generation"] == generation):
+                active["cancelled"].set()
+                if active.get("batch"):
+                    self.batch.process.interrupt()
+                elif slot in self.runners:
+                    self.runners[slot].interrupt()
+
+    def pause(self, job_id, generation, paused, hard=False):
+        """暂停/恢复一个生成批次，并把状态传导到派活池。
+
+        外部程序调 `/jobs/{id}/generations/{g}/pause` 时，片段可能已经进了
+        任务池；只改本地 `queue_paused` 等于什么也没停——从机还在算。
+        先停池子（hard 时撤回在跑的批），再改本地队列；恢复时把仍被池子
+        占着的 idx 继续按住，避免本地和远端同时算同一段。
+        """
+        hub = getattr(getattr(self, "handoff", None), "hub", None)
+        if hub is not None:
+            if paused:
+                hub.pause_job(job_id, hard=hard)
+            else:
+                hub.resume_job(job_id)
+        with self.lock:
+            if paused and hard:
+                # 本机没走派活时，hub 里没有这条任务；hard 暂停必须直接停
+                # 当前批，否则调用方看到的就是「已暂停但 GPU 还在算」。
+                self._interrupt_active(job_id, generation)
+            keep = []
+            if not paused and hub is not None:
+                keep = hub.dispatched_items().get(str(job_id), [])
+            self.store.pause_generation(job_id, generation, paused, keep_paused=keep)
+            self.wake.set()
+
+    def dispatch_job(self, job_id, priority=0):
+        """把一个已存在的作品/批次推进任务池。
+
+        普通提交走 `_auto_dispatch`；外部批量推理接口建的是 `dispatch_hidden`
+        临时任务，提交路径会主动跳过自动分流（避免工人自我递归），所以这里
+        显式分流一次。是否真的派出去仍由 `dispatch.auto` 与连接状态决定。
+        """
+        from .dispatch.auto import dispatch_submission
+        job = self.store.get(job_id)
+        if job is None:
+            return 0
+        try:
+            return dispatch_submission(self, job, priority=priority)
+        except Exception as exc:              # noqa: BLE001 - 分流是加法，不能拖垮提交
+            print(f"[dispatch] 批量推理分流失败，留在本地生成: {exc}", flush=True)
+            return 0
+
     def cancel(self, job_id, generation=None):
         with self.lock:
             self.store.cancel(job_id, generation)
-            for slot, active in self.active.items():
-                if active["job_id"] == job_id and (generation is None or active["generation"] == generation):
-                    active["cancelled"].set()
-                    if active.get("batch"):
-                        self.batch.process.interrupt()
-                    elif slot in self.runners:
-                        self.runners[slot].interrupt()
+            self._interrupt_active(job_id, generation)
             self.workflow_audio.cancelled(job_id, generation)
         # 锁外再撤池子任务：hub.cancel_job 会做账本写入，别占着推理锁。
         self.cancel_pool_for(job_id)
@@ -340,9 +386,9 @@ class Manager(BatchExecution, InferenceTelemetry):
             segments = self.store.db.execute("""SELECT COUNT(*),COALESCE(SUM(s.audio_deleted),0),
                 COALESCE(SUM(CASE WHEN s.status='done' AND s.audio IS NOT NULL AND s.audio<>'' THEN 1 ELSE 0 END),0),
                 COALESCE(MAX(s.duration),0),COALESCE(MAX(s.created),0)
-                FROM segments s JOIN jobs j ON j.id=s.job_id WHERE j.record_only=0""").fetchone()
+                FROM segments s JOIN jobs j ON j.id=s.job_id WHERE j.record_only=0 AND j.dispatch_hidden=0""").fetchone()
             jobs = self.store.db.execute("""SELECT COUNT(*),COALESCE(SUM(deleted),0),
-                COALESCE(MAX(updated),0) FROM jobs WHERE record_only=0""").fetchone()
+                COALESCE(MAX(updated),0) FROM jobs WHERE record_only=0 AND dispatch_hidden=0""").fetchone()
         try:
             stamp = (self.root / "audio").stat().st_mtime_ns
         except OSError:
@@ -530,6 +576,9 @@ class Manager(BatchExecution, InferenceTelemetry):
             temporary.unlink(missing_ok=True)
             with self.lock:
                 if cancelled.is_set():
+                    # hard 暂停与取消共用 cancelled；取消已把行改成 cancelled，
+                    # requeue 只认 running，所以这里只把暂停中的行放回队列。
+                    self.store.requeue(job_id, index)
                     self.execution_finished(slot, 'cancelled')
                 self.active.pop(slot, None)
                 self.current = next(((a["job_id"], a["index"]) for a in self.active.values()), None)

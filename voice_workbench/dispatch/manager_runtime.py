@@ -127,7 +127,11 @@ class ManagerRuntime:
         return True
 
     def cancel(self, job_id: str):
-        self.manager.store.cancel(job_id)
+        # 这里必须走 Manager.cancel，而不是只改 store 状态：
+        # Manager.cancel 会 set 当前批的 cancelled 事件并 interrupt 批处理进程。
+        # 只调 store.cancel 的话，从机账本上的行变成 cancelled，但 GPU 上的
+        # 这一批仍会算完；跑完 finish 更新 0 行，音频变成无引用的缓存文件。
+        self.manager.cancel(job_id)
 
 
 __all__ = ["ManagerRuntime"]

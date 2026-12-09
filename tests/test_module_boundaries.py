@@ -59,7 +59,11 @@ def test_modular_routes_preserve_the_previous_external_http_contract(tmp_path):
                  '/inference/setup', '/inference/setup/pause', '/inference/benchmark', '/inference/benchmark/cancel',
                  '/settings/dispatch'):
         actual['paths'].pop(path)
-    for name in ('BatchSettings', 'PlanRequest', 'SetupRequest', 'BenchmarkRequest'):
+    for path in list(actual['paths']):
+        if path.startswith('/inference/batches'):
+            actual['paths'].pop(path)
+    for name in ('BatchSettings', 'PlanRequest', 'SetupRequest', 'BenchmarkRequest',
+                 'BatchCreateRequest', 'BatchItemInput'):
         actual['components']['schemas'].pop(name)
     actual['components']['schemas']['JobInput']['properties'].pop('inference_mode')
     actual['components']['schemas']['EngineDownload']['properties'].pop('source')

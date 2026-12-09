@@ -1,6 +1,11 @@
 """Discover/configure optional batch backends and preview routing without queuing."""
+import time
+
 from fastapi import APIRouter, Request
-from ..batch_inference.schemas import BatchSettings, PlanRequest, SetupRequest, BenchmarkRequest
+from fastapi.responses import FileResponse
+
+from ..batch_inference.schemas import (BatchCreateRequest, BatchSettings, PlanRequest,
+                                       SetupRequest, BenchmarkRequest)
 from ..errors import VoiceError
 from .context import manager
 
@@ -60,3 +65,124 @@ def plan(body: PlanRequest, request: Request):
     voice, _ = m.config.resolve(body.voice_id)
     # Resolve only. No seed materialization, reference copy, queued job or model load.
     return m.batch.plan(voice, body.texts)
+
+
+# -- 对外批量推理 -----------------------------------------------------------
+# 其他程序只需要这一组接口：提交一批文本，拿 batch_id，查状态/取音频/取消。
+# 不要求调用方理解「作品 / generation / 任务池」；这些是内部实现。
+
+def _batch_view(m, batch_id: str) -> dict:
+    job = m.store.get(batch_id)
+    if job is None:
+        raise VoiceError('BATCH_NOT_FOUND', '批量任务不存在', stage='批量推理')
+    segments = job.get('segments') or []
+    hub = getattr(getattr(m, 'handoff', None), 'hub', None)
+    dispatched = bool(hub and hub.dispatched_items().get(batch_id))
+    if dispatched:
+        paused = batch_id in getattr(hub, 'paused_jobs', set())
+    else:
+        queued = [item for item in segments if item.get('status') == 'queued']
+        paused = bool(queued) and all(item.get('queue_paused') for item in queued)
+    items = []
+    for item in segments:
+        audio = item.get('audio')
+        if audio:
+            prefix = '/workflow/audio' if item.get('audio_storage') == 'temporary' else '/audio'
+            audio_url = f'{prefix}/{audio}'
+        else:
+            audio_url = None
+        items.append({'id': str(item.get('source_id') or item['idx']),
+                      'index': int(item['idx']), 'state': item['status'],
+                      'audio_url': audio_url, 'error': item.get('error'),
+                      'inference': item.get('inference'),
+                      'seconds': item.get('generation_seconds')})
+    status = str(job.get('status') or 'queued')
+    if status == 'draft':
+        status = 'queued'
+    return {'batch_id': batch_id, 'status': status, 'paused': paused,
+            'total': int(job.get('total') or len(segments)),
+            'completed': int(job.get('completed') or 0),
+            'failed': int(job.get('failed') or 0), 'items': items}
+
+
+@router.post('/inference/batches', status_code=202)
+def create_batch(body: BatchCreateRequest, request: Request):
+    m = manager(request)
+    segments = []
+    for item in body.items:
+        segment = {'text': item.text}
+        if item.id:
+            segment['source_id'] = item.id
+        segments.append(segment)
+    job_id = m.submit(body.title, body.voice_id, segments, overrides=body.overrides,
+                      inference_mode='batch', dispatch_hidden=True)
+    m.dispatch_job(job_id, priority=body.priority)
+    return _batch_view(m, job_id)
+
+
+@router.get('/inference/batches/{batch_id}')
+def batch_status(batch_id: str, request: Request):
+    return _batch_view(manager(request), batch_id)
+
+
+@router.post('/inference/batches/{batch_id}/cancel')
+def cancel_batch(batch_id: str, request: Request):
+    m = manager(request)
+    _batch_view(m, batch_id)
+    m.cancel(batch_id)
+    return _batch_view(m, batch_id)
+
+
+def _pause_batch(batch_id: str, request: Request, paused: bool, hard: bool = False):
+    m = manager(request)
+    job = m.store.get(batch_id)
+    if job is None:
+        raise VoiceError('BATCH_NOT_FOUND', '批量任务不存在', stage='批量推理')
+    generations = [int(item.get('generation') or 1) for item in job.get('segments') or []]
+    generation = max(generations or [1])
+    m.pause(batch_id, generation, paused, hard=hard)
+    return _batch_view(m, batch_id)
+
+
+@router.post('/inference/batches/{batch_id}/pause')
+def pause_batch(batch_id: str, request: Request, hard: bool = True):
+    return _pause_batch(batch_id, request, True, hard=hard)
+
+
+@router.post('/inference/batches/{batch_id}/resume')
+def resume_batch(batch_id: str, request: Request):
+    return _pause_batch(batch_id, request, False)
+
+
+@router.post('/inference/batches/{batch_id}/wait')
+def wait_batch(batch_id: str, request: Request, timeout: float = 30.0, interval: float = 0.25):
+    """等这一批到终态；超时返回当前状态和 timed_out=true。
+
+    这是给不方便写轮询的调用方的便捷入口，不改变后台执行方式。
+    """
+    m = manager(request)
+    deadline = time.monotonic() + max(0.0, min(float(timeout or 0), 300.0))
+    while True:
+        view = _batch_view(m, batch_id)
+        if view['status'] in ('done', 'failed', 'cancelled'):
+            return {**view, 'timed_out': False}
+        if time.monotonic() >= deadline:
+            return {**view, 'timed_out': True}
+        time.sleep(max(0.05, min(float(interval or 0.25), 2.0)))
+
+
+@router.get('/inference/batches/{batch_id}/items/{index}/audio')
+def batch_audio(batch_id: str, index: int, request: Request):
+    m = manager(request)
+    job = m.store.get(batch_id)
+    if job is None:
+        raise VoiceError('BATCH_NOT_FOUND', '批量任务不存在', stage='批量推理')
+    item = next((entry for entry in job.get('segments') or []
+                 if int(entry['idx']) == int(index)), None)
+    if item is None or not item.get('audio'):
+        raise VoiceError('AUDIO_NOT_FOUND', '这一条还没有音频', stage='批量推理')
+    folder = m.workflow_audio.root if item.get('audio_storage') == 'temporary' else m.root / 'audio'
+    path = folder / str(item['audio'])
+    if not path.is_file():
+        raise VoiceError('AUDIO_NOT_FOUND', '音频文件不在磁盘上', stage='批量推理')
+    return FileResponse(path, media_type='audio/wav')

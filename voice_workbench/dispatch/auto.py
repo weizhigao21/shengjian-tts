@@ -15,7 +15,7 @@ manager 锁——本地队列取活也走 manager 锁，所以不存在「刚入
 from __future__ import annotations
 
 
-def dispatch_submission(manager, job) -> int:
+def dispatch_submission(manager, job, priority: int = 0) -> int:
     """把这部作品里从机能做的排队片段推进池子。返回入池的片段数。
 
     `job` 是 `store.get(job_id)` 的完整形状。四道门槛，任何一道不过就整单
@@ -56,7 +56,8 @@ def dispatch_submission(manager, job) -> int:
     fingerprint = str(job.get("fingerprint") or next(
         (s.get("fingerprint") for s in job.get("segments") or [] if s.get("fingerprint")), ""))
     hub.plan(job.get("display_title") or job.get("title") or "未命名",
-             voice_id, job.get("overrides"), items, job=job_id, fingerprint=fingerprint)
+             voice_id, job.get("overrides"), items, job=job_id, fingerprint=fingerprint,
+             priority=int(priority or 0))
     manager.store.pause_segments(job_id, [item["idx"] for item in items], paused=True)
     return len(items)
 

@@ -80,6 +80,14 @@ class MasterHub:
         # 免得为了多两个数字去改一个已经被界面与测试依赖的契约。
         self.stats = {"adopted": 0, "skipped": 0}
         self.counters = {"received": 0, "duplicate": 0}
+        # 暂停是「不再发新活」，不是「把手上这一批撕掉」：
+        # - paused=True 时 `_take` 不再发任务，正在跑的批继续跑完（最多一批）；
+        # - hard=True 时把 RUNNING 放回 QUEUED 并换 epoch，从机下一次 poll
+        #   拿到 lost，本地取消这一批；任务留在队列里等 resume。
+        # 用内存标志而不是账本：主端重启后默认恢复派活，避免一个忘记恢复的
+        # 暂停把池子永久冻住。`paused_jobs` 是作品级暂停，清空池子时一起清。
+        self.paused = False
+        self.paused_jobs: set[str] = set()
         # 连上来的从机。为什么单独记：手上没活的时候它也必须被看得见，
         # 否则主端只能从「running」猜有没有人连着，空池子时显示「没有从机」——
         # 而人刚在那台电脑上点了「连接」。
@@ -207,6 +215,72 @@ class MasterHub:
         task["failure_by"] = {}
         task["epoch"] = int(task.get("epoch") or 0) + 1
         task["updated"] = now
+
+    def _return_to_queue(self, task: dict, now: float, reason: str = ""):
+        """把正在跑的一批放回队列，但不记失败、不清已交回条目。
+
+        暂停和失败是两种事：失败要消耗 attempts，暂停只是「先别算」。
+        换 epoch 是为了让旧从机的迟到上传/commit 立刻失效；它下一次 poll
+        会拿到 lost，本地取消这一批。
+        """
+        task["state"] = p.QUEUED
+        task["slave"] = ""
+        task["slave_name"] = ""
+        task["slot"] = ""
+        task["lease_until"] = 0.0
+        task["deadline"] = 0.0
+        task["run_state"] = ""
+        task["phase"] = ""
+        task["progress"] = 0
+        task["done"] = len(task.get("received") or {})
+        task["epoch"] = int(task.get("epoch") or 0) + 1
+        task["updated"] = now
+        if reason:
+            task["error"] = reason
+        self._save(task)
+
+    def pause(self, hard: bool = False) -> int:
+        """暂停整个池子：不再发新活；hard 时把在跑的批放回队列。"""
+        with self.lock:
+            self._sync()
+            self.paused = True
+            requeued = 0
+            if hard:
+                now = self.clock()
+                for task in list(self.tasks.values()):
+                    if task["state"] == p.RUNNING:
+                        self._return_to_queue(task, now, "任务池已暂停")
+                        requeued += 1
+            self.note("任务池已暂停" + ("（在跑的批已撤回队列）" if hard else ""), "warn")
+            return requeued
+
+    def resume(self):
+        with self.lock:
+            self.paused = False
+            self.note("任务池已恢复派发")
+
+    def pause_job(self, job: str, hard: bool = False) -> int:
+        """暂停一个作品的派活；hard 时撤回它正在跑的批。"""
+        target = str(job or "")
+        if not target:
+            return 0
+        with self.lock:
+            self._sync()
+            self.paused_jobs.add(target)
+            requeued = 0
+            if hard:
+                now = self.clock()
+                for task in list(self.tasks.values()):
+                    if str(task.get("job") or "") == target and task["state"] == p.RUNNING:
+                        self._return_to_queue(task, now, "作品已暂停")
+                        requeued += 1
+            self.note(f"作品 {target} 的派活已暂停" + ("（在跑的批已撤回队列）" if hard else ""), "warn")
+            return requeued
+
+    def resume_job(self, job: str):
+        with self.lock:
+            self.paused_jobs.discard(str(job or ""))
+            self.note(f"作品 {job} 的派活已恢复")
 
     def _covered(self, job: str, part: dict) -> bool:
         """这一条是否已经被池子里另一条活动任务占着（同作品、同段、同 spec）。"""
@@ -458,6 +532,7 @@ class MasterHub:
             return 0
         with self.lock:
             self._sync()
+            self.paused_jobs.discard(target)
             cancelled = 0
             now = self.clock()
             for task in list(self.tasks.values()):
@@ -583,6 +658,8 @@ class MasterHub:
         机器自报、且被主端配置夹紧后的并行上限，默认 1 保持旧行为。
         """
         peer = self._peer(slave, name, voices)
+        if self.paused:
+            return None
         if float(peer.get("cooldown_until") or 0) > now:
             return None
         slot = "" if slot is None else str(slot)
@@ -607,6 +684,8 @@ class MasterHub:
         for ident in sorted(self.order, key=rank):
             task = self.tasks[ident]
             if task["state"] != p.QUEUED:
+                continue
+            if str(task.get("job") or "") in self.paused_jobs:
                 continue
             if task["items"] and not open_items(task):
                 # 条目全都交回了，只是收尾的那句话没送到（断网、进程被杀）。
@@ -871,7 +950,7 @@ class MasterHub:
                     self._renew(task, now, self.lease_v3)
                     peer["state"] = p.BUSY
                     return {"run": self._run_view(task), "lease": self.lease_v3,
-                            "limit": limit,
+                            "limit": limit, "paused": bool(self.paused),
                             "commands": [], "server_time": now, "protocol": p.PROTOCOL,
                             "hint": ""}
                 # 这一批已经不是它的了（超时被回收/已 commit/被吊销）。不要
@@ -879,19 +958,21 @@ class MasterHub:
                 # 都以为自己在干活。让它停掉旧批，下一轮再空手来领。
                 peer["state"] = p.IDLE
                 return {"run": None, "lost": True, "lease": self.lease_v3,
-                        "limit": limit, "commands": [], "server_time": now,
+                        "limit": limit, "paused": bool(self.paused),
+                        "commands": [], "server_time": now,
                         "protocol": p.PROTOCOL, "hint": ""}
             task = self._take(slave, name, voices, now, self.lease_v3,
                               slot=slot, max_runs=peer["max_runs"])
             if task is not None:
                 peer["state"] = p.BUSY
                 return {"run": self._run_view(task), "lease": self.lease_v3,
-                        "limit": limit,
+                        "limit": limit, "paused": bool(self.paused),
                         "commands": [], "server_time": now, "protocol": p.PROTOCOL, "hint": ""}
             active = any(item["state"] == p.RUNNING and item["slave"] == slave
                          for item in self.tasks.values())
             peer["state"] = p.BUSY if active else p.IDLE
-            return {"run": None, "lease": self.lease_v3, "limit": limit, "commands": [],
+            return {"run": None, "lease": self.lease_v3, "limit": limit,
+                    "paused": bool(self.paused), "commands": [],
                     "server_time": now, "protocol": p.PROTOCOL,
                     "hint": "" if active else self.hint_for(voices)}
 
@@ -1157,6 +1238,8 @@ class MasterHub:
                               if task.get("metrics")), key=lambda m: float(m.get("committed") or 0),
                              default=None)
             return {"counts": counts, "total": len(tasks), "slaves": list(slaves.values()),
+                    "paused": bool(self.paused),
+                    "paused_jobs": sorted(self.paused_jobs),
                     # 连着的从机（含手上没活的）：主端界面据此区分「没人连」与
                     # 「连着但池子是空的」——这两种情况该做的下一步完全不同。
                     "peers": [{"id": peer["id"], "name": peer.get("name") or peer["id"],
@@ -1196,6 +1279,8 @@ class MasterHub:
     def clear(self):
         """交接结束时调用：把在跑的任务放回队列，下次开启继续派。"""
         with self.lock:
+            self.paused = False
+            self.paused_jobs.clear()
             for task in self.tasks.values():
                 if task["state"] == p.RUNNING:
                     task["state"] = p.QUEUED

@@ -200,6 +200,14 @@ class Agent:
         if thread and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=wait)
         self._thread = None
+        # 停轮询不等于停推理：已经提交到本机 Manager 的 job 还在 GPU 上。
+        # 先读断点里的 job（线程退出时不会清它），再走 Manager.cancel，
+        # 让「停止从机」和主端收回任务一样真的把当前批 interrupt 掉。
+        state = self._load_state()
+        job = str(state.get("job") or "")
+        if job:
+            self._cancel_local(job)
+            self._clear_state()
         try:
             self.metrics.stop()
         except Exception:                  # noqa: BLE001

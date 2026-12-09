@@ -91,6 +91,22 @@ def dispatch_plan(body: dict, request: Request):
     return {**answer, "paused": paused, "dispatch": m.handoff.hub.snapshot()}
 
 
+@router.post("/handoff/dispatch/pause")
+def dispatch_pause(request: Request, body: dict | None = None):
+    """暂停任务池：不再发新活；hard=true 时把在跑的批撤回队列。"""
+    m = manager(request)
+    hard = bool((body or {}).get("hard"))
+    requeued = m.handoff.hub.pause(hard=hard)
+    return {"paused": True, "requeued": requeued, "dispatch": m.handoff.hub.snapshot()}
+
+
+@router.post("/handoff/dispatch/resume")
+def dispatch_resume(request: Request):
+    m = manager(request)
+    m.handoff.hub.resume()
+    return {"paused": False, "dispatch": m.handoff.hub.snapshot()}
+
+
 @router.post("/handoff/dispatch/retry")
 def dispatch_retry(body: dict, request: Request):
     """手动重派失败的批次。带 `task_ids` 指定；否则重派该作品所有失败任务。"""

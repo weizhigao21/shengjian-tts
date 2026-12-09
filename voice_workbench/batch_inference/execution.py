@@ -154,6 +154,12 @@ class BatchExecution:
                     pass
             with self.lock:
                 if cancelled.is_set():
+                    # hard 暂停会把本机在跑的批 interrupt 掉；这些行还停在
+                    # running，必须放回队列（并保留 queue_paused），恢复后才
+                    # 能继续。真正取消时 store.cancel 已把行改成 cancelled，
+                    # requeue 只认 running，不会把取消的任务复活。
+                    for item in items:
+                        self.store.requeue(job['id'], item['idx'])
                     self.execution_finished(slot, 'cancelled')
                 self.active.pop(slot, None)
                 self.current = next(((a['job_id'], a['index']) for a in self.active.values()), None)

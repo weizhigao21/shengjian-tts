@@ -34,6 +34,11 @@ class Store:
                 filters.append("j.title NOT IN ('双语工作流配音','工作流兼容请求')")
                 if "workflow_key" in columns:
                     filters.append("j.workflow_key IS NULL")
+            # Dispatch/local-worker jobs are execution records, not works. The
+            # filter must sit in SQL, before LIMIT: otherwise a long dispatch run
+            # fills the 100-row window and pushes real works out of the sidebar.
+            if "dispatch_hidden" in columns:
+                filters.append("j.dispatch_hidden=0")
             visible = "WHERE " + " AND ".join(filters)
             rows = db.execute(f"""SELECT j.*,count(s.idx) AS total,
                 COALESCE(SUM(CASE WHEN s.status='done' THEN 1 ELSE 0 END),0) AS completed,
@@ -377,11 +382,32 @@ class Store:
             self.db.execute("UPDATE segments SET status='queued',error=NULL WHERE job_id=? AND idx=? AND status='running'", (job_id, index))
             self._refresh(job_id)
 
-    def pause_generation(self, job_id, generation, paused):
+    def pause_generation(self, job_id, generation, paused, keep_paused=None):
+        """暂停/恢复一整代。
+
+        `resume` 时如果 `keep_paused` 非空，这些 idx 仍保持暂停：它们还在派活
+        池里，本地队列一放开就会和远端重复计算。整个更新在同一个事务里完成，
+        本地取活看到的要么是「全暂停」，要么是「只放开没派出去的那些」。
+        """
         with self.lock, self.db:
-            cursor = self.db.execute("""UPDATE segments SET queue_paused=? WHERE job_id=? AND generation=?""",
-                                     (int(paused), job_id, generation))
-            return bool(cursor.rowcount)
+            if paused:
+                cursor = self.db.execute(
+                    """UPDATE segments SET queue_paused=1 WHERE job_id=? AND generation=?""",
+                    (job_id, generation))
+                return bool(cursor.rowcount)
+            cursor = self.db.execute(
+                """UPDATE segments SET queue_paused=0 WHERE job_id=? AND generation=?""",
+                (job_id, generation))
+            changed = bool(cursor.rowcount)
+            idxs = sorted({int(idx) for idx in (keep_paused or [])})
+            for start in range(0, len(idxs), 900):
+                chunk = idxs[start:start + 900]
+                marks = ",".join("?" for _ in chunk)
+                self.db.execute(
+                    f"""UPDATE segments SET queue_paused=1
+                        WHERE job_id=? AND generation=? AND idx IN ({marks})""",
+                    [job_id, generation, *chunk])
+            return changed
 
     def pause_segments(self, job_id, idxs, paused):
         """只暂停指定片段（自动派发用）：本地队列按 queue_paused=0 取活，会跳过它们。
@@ -472,7 +498,8 @@ class Store:
             rows = self.db.execute("""SELECT s.*,j.title AS work_title,j.deleted AS work_deleted,
                 j.auto_named AS work_auto_named,j.editor_state AS work_editor_state
                 FROM segments s JOIN jobs j ON j.id=s.job_id
-                WHERE j.record_only=0 AND s.audio_deleted=0 AND s.status='done' AND s.audio IS NOT NULL AND s.audio!=''
+                WHERE j.record_only=0 AND j.dispatch_hidden=0 AND s.audio_deleted=0
+                AND s.status='done' AND s.audio IS NOT NULL AND s.audio!=''
                 ORDER BY s.created DESC,s.job_id,s.idx DESC""")
             result = []
             documents = {}

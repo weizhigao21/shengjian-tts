@@ -33,6 +33,22 @@ class PlanRequest(BaseModel):
     texts: list[str] = Field(min_length=1, max_length=10000)
 
 
+class BatchItemInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_.-]{1,64}$")
+    text: str = Field(min_length=1, max_length=5000)
+
+
+class BatchCreateRequest(BaseModel):
+    """其他程序调用的最小批量推理契约：一批文本进，一个 batch_id 出。"""
+    model_config = ConfigDict(extra="forbid")
+    voice_id: str = "default"
+    title: str = Field(default="批量推理", max_length=200)
+    items: list[BatchItemInput] = Field(min_length=1, max_length=10000)
+    overrides: dict | None = None
+    priority: int = 0
+
+
 class SetupRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     action: Literal['all', 'runtime', 'model', 'detect'] = 'all'

@@ -76,7 +76,7 @@ def test_paused_generation_does_not_block_other_work_and_can_resume(tmp_path):
         held = client.post('/jobs', json={'segments':[{'text':'active'},{'text':'held'}], 'record_only':True}).json()
         wait_job(manager.store.get, held['job_id'], ('running',))
         control = f"/jobs/{held['job_id']}/generations/{held['generation']}"
-        assert client.post(control+'/pause').json()['paused'] is True
+        assert client.post(control+'/pause?hard=false').json()['paused'] is True
         other = client.post('/jobs', json={'segments':[{'text':'other'}]}).json()
         runner.block.clear()
         assert wait_job(manager.store.get, other['job_id'])['status']=='done'
@@ -281,7 +281,7 @@ def test_pause_scope_and_cancel_allow_next_generation_without_resuming_old_rows(
             {'text': 'active'}, {'text': 'paused'}]}).json()
         wait_job(manager.store.get, first['job_id'], ('running',))
         control = f"/jobs/{first['job_id']}/generations/1"
-        client.post(control + '/pause').raise_for_status()
+        client.post(control + '/pause?hard=false').raise_for_status()
         second = client.post('/jobs', json={'workflow_key': 'one-run', 'segments': [{'text': 'next generation'}]}).json()
         runner.block.clear()
         wait_job(lambda key: client.get(f'/jobs/{key}?generation=2').json(), first['job_id'], ('done',))

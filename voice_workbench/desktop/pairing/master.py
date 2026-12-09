@@ -123,8 +123,11 @@ class MasterPanel(QWidget):
         self.dispatch_label.setWordWrap(True)
         self.dispatch_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         self.dispatch_button = button("派发当前作品", self.dispatch_plan, "import")
+        self.pause_button = button("暂停任务池", self.toggle_pause)
+        self.pause_button.setToolTip("暂停后不再给从机发新活；正在跑的这一批会跑完。")
+        self.paused = False
         self.pool_card = settings_group([settings_row(
-            "任务池", self.dispatch_label, (self.dispatch_button,))])
+            "任务池", self.dispatch_label, (self.dispatch_button, self.pause_button))])
         # 自动派发：双语工作流提交即分流，不用手动打开作品点派发。勾选状态
         # 跟着一秒一次的 /handoff 轮询走，**不发单独的请求**——测试与离线
         # 场景里的假客户端只会返回裸 dict，`checked()` 收到就炸；轮询也不该
@@ -359,6 +362,12 @@ class MasterPanel(QWidget):
         self.asset_status.setText("没有开始：" + str(message))
 
     # -- 派发任务 ----------------------------------------------------------
+    def toggle_pause(self):
+        endpoint = "/handoff/dispatch/resume" if self.paused else "/handoff/dispatch/pause"
+        self.owner.call(lambda client: checked(client.post(endpoint, json={})),
+                        lambda result: self.poll(),
+                        lambda message: self.dispatch_label.setText("任务池操作失败：" + str(message)))
+
     def dispatch_plan(self):
         """把当前作品里还没生成的片段放进任务池。
 
@@ -390,6 +399,11 @@ class MasterPanel(QWidget):
 
     def _render_dispatch(self, snapshot):
         self.state_chunk = int(snapshot.get("chunk") or 0)
+        self.paused = bool(snapshot.get("paused"))
+        self.pause_button.setText("恢复任务池" if self.paused else "暂停任务池")
+        self.pause_button.setToolTip(
+            "任务池已暂停：不再发新活；恢复后继续派发。" if self.paused
+            else "暂停后不再给从机发新活；正在跑的这一批会跑完。")
         counts = snapshot.get("counts") or {}
         total = snapshot.get("total") or 0
         failed = snapshot.get("failed") or []

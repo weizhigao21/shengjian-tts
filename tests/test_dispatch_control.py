@@ -1,0 +1,155 @@
+"""P0：暂停/取消必须真的停到执行端。
+
+- 从机的 `ManagerRuntime.cancel` 不能再只改 store：必须走 `Manager.cancel`，
+  否则 GPU 上正在跑的这一批会继续算完。
+- 任务池支持全局/作品级暂停：暂停后不再发新活；hard 暂停把在跑的批换 epoch
+  放回队列，从机下一次 poll 收到 lost。
+- 恢复作品时，仍被池子占着的 idx 要继续对本机队列暂停，避免两边重复计算。
+"""
+from __future__ import annotations
+
+import threading
+from types import SimpleNamespace
+
+from voice_workbench.dispatch.hub import MasterHub
+from voice_workbench.dispatch.manager_runtime import ManagerRuntime
+from voice_workbench.manager import Manager
+from voice_workbench.store import Store
+
+
+class FakeManager:
+    def __init__(self):
+        self.cancelled = []
+
+    def cancel(self, job_id):
+        self.cancelled.append(job_id)
+
+
+class FakeHub:
+    def __init__(self):
+        self.calls = []
+
+    def pause_job(self, job, hard=False):
+        self.calls.append(("pause", job, hard))
+        return 0
+
+    def resume_job(self, job):
+        self.calls.append(("resume", job))
+
+    def dispatched_items(self):
+        return {"job-1": [1]}
+
+
+def test_runtime_cancel_delegates_to_manager_cancel():
+    manager = FakeManager()
+    ManagerRuntime(manager).cancel("job-1")
+    assert manager.cancelled == ["job-1"], "只改 store 不够，必须让 Manager 停掉当前批"
+
+
+def test_hub_pause_stops_new_work_and_resume_continues(tmp_path):
+    hub = MasterHub(tmp_path)
+    hub.plan("作品", "voice-1", None, ["一", "二"], job="job-1", chunk=1)
+
+    first = hub.poll("slave-a", "A", ["voice-1"])
+    assert first["run"] is not None
+
+    hub.pause()
+    blocked = hub.poll("slave-b", "B", ["voice-1"])
+    assert blocked["run"] is None and blocked["paused"] is True
+
+    hub.resume()
+    resumed = hub.poll("slave-b", "B", ["voice-1"])
+    assert resumed["run"] is not None
+
+
+def test_hub_hard_pause_requeues_running_and_slave_sees_lost(tmp_path):
+    hub = MasterHub(tmp_path)
+    hub.plan("作品", "voice-1", None, ["一", "二"], job="job-1", chunk=1)
+    first = hub.poll("slave-a", "A", ["voice-1"])
+    run = first["run"]
+
+    assert hub.pause(hard=True) == 1
+    task = next(item for item in hub.task_list() if item["id"] == run["id"])
+    assert task["state"] == "queued" and task["slave"] == ""
+    assert task["epoch"] == run["epoch"] + 1
+
+    lost = hub.poll("slave-a", "A", ["voice-1"], run=run["id"], epoch=run["epoch"])
+    assert lost.get("lost") is True
+    hub.resume()
+
+
+def test_hub_job_pause_only_blocks_that_job(tmp_path):
+    hub = MasterHub(tmp_path)
+    hub.plan("A", "voice-1", None, ["a"], job="job-a", chunk=1)
+    hub.plan("B", "voice-1", None, ["b"], job="job-b", chunk=1)
+
+    hub.pause_job("job-a")
+    answer = hub.poll("slave-a", "A", ["voice-1"])
+    assert answer["run"] is not None and answer["run"]["job"] == "job-b"
+
+    hub.resume_job("job-a")
+
+
+def test_resume_generation_keeps_dispatched_segments_paused(tmp_path):
+    store = Store(tmp_path)
+    job = store.create("作品", {"id": "voice-1"}, "fp-1",
+                       [{"text": "一"}, {"text": "二"}, {"text": "三"}])
+    store.pause_generation(job, 1, True)
+
+    store.pause_generation(job, 1, False, keep_paused=[1])
+    paused = [item["queue_paused"] for item in store.get(job)["segments"]]
+    assert paused == [1, 0, 0], "仍在池子里的 idx 不能跟着恢复"
+
+
+def test_manager_pause_wires_hub_and_local_queue(tmp_path):
+    store = Store(tmp_path)
+    job = store.create("作品", {"id": "voice-1"}, "fp-1",
+                       [{"text": "一"}, {"text": "二"}])
+    hub = FakeHub()
+    manager = object.__new__(Manager)
+    manager.store = store
+    manager.lock = threading.RLock()
+    manager.wake = threading.Event()
+    manager.handoff = SimpleNamespace(hub=hub)
+    hub.dispatched_items = lambda: {job: [1]}
+
+    manager.pause(job, 1, True, hard=True)
+    assert ("pause", job, True) in hub.calls
+    assert all(item["queue_paused"] for item in store.get(job)["segments"])
+
+    manager.pause(job, 1, False)
+    assert ("resume", job) in hub.calls
+    paused = [item["queue_paused"] for item in store.get(job)["segments"]]
+    assert paused == [1, 0], "idx 1 还在池子里，恢复后本机仍要跳过它"
+
+
+def test_agent_stop_cancels_the_local_job_it_left_running(tmp_path):
+    """从机窗口点停止：轮询线程退出还不够，已提交到本机 Manager 的 job 也要停。"""
+    from voice_workbench.dispatch.agent import Agent
+
+    class Runtime:
+        def __init__(self):
+            self.cancelled = []
+            self.manager = SimpleNamespace(
+                root=tmp_path,
+                config=SimpleNamespace(dispatch_settings=lambda: {"max_runs_per_peer": 1}),
+            )
+
+        def cancel(self, job_id):
+            self.cancelled.append(job_id)
+
+        def voices(self):
+            return []
+
+        def warm(self):
+            return False
+
+    runtime = Runtime()
+    agent = Agent(runtime)
+    agent.master = "127.0.0.1:9000"
+    agent._write_state({"id": "run-1", "epoch": 3}, "job-1", [{"id": "item-1", "text": "一"}])
+
+    agent.stop()
+
+    assert runtime.cancelled == ["job-1"]
+    assert agent._load_state() == {}, "停止后不能留下会被下一次启动续跑的断点"

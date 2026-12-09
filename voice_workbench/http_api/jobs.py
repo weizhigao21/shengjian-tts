@@ -138,19 +138,18 @@ def generation_progress(job_id: str, generation: int, request: Request, pending:
     return result
 
 
-def pause_generation(job_id, generation, request, paused):
+def pause_generation(job_id, generation, request, paused, hard=False):
     m = manager(request)
     with m.lock:
         if m.store.generation_progress(job_id, generation) is None:
             raise VoiceError('JOB_NOT_FOUND', '生成批次不存在', stage='批次控制')
-        m.store.pause_generation(job_id, generation, paused)
-        m.wake.set()
+    m.pause(job_id, generation, paused, hard=hard)
     return {'job_id': job_id, 'generation': generation, 'paused': paused}
 
 
 @router.post("/jobs/{job_id}/generations/{generation}/pause")
-def pause_generation_route(job_id: str, generation: int, request: Request):
-    return pause_generation(job_id, generation, request, True)
+def pause_generation_route(job_id: str, generation: int, request: Request, hard: bool = True):
+    return pause_generation(job_id, generation, request, True, hard=hard)
 
 
 @router.post("/jobs/{job_id}/generations/{generation}/resume")
