@@ -305,6 +305,49 @@ def test_manual_dispatch_pauses_the_local_queue_for_that_job(tmp_path):
         runner.block.clear()
 
 
+def test_leftover_dispatch_segments_wait_for_a_choice(tmp_path):
+    """路由级验收：没人认领的派活段只是「待处理」，不能变成一次本机生成。
+
+    0.19.14 的启动兜底直接解除暂停，本地队列 0.1 秒一轮自己去捡——用户没点
+    生成，程序却算了几千段。这里同时验收界面上的两个出口（在本机生成 / 取消）。
+    """
+    from fastapi.testclient import TestClient
+    from test_service import ControlledRunner
+    from voice_workbench.api import create_app
+
+    runner = ControlledRunner()
+    runner.block.set()
+    with TestClient(create_app(tmp_path, runner)) as client:
+        job_id = client.post("/jobs", json={
+            "title": "派活遗留", "segments": [{"text": "第一句"}, {"text": "第二句"},
+                                              {"text": "第三句"}]}).json()["job_id"]
+        assert client.post("/handoff/dispatch", json={"job_id": job_id, "chunk": 1}).status_code == 202
+        manager = client.app.state.manager
+        # 从机整批失联（清空账本）：`on_discard` 会替这些作品做归类。
+        manager.handoff.hub.reset()
+        held = manager.stale_segments()["count"]
+        assert held >= 2, "没人认领的派活段必须被标成遗留"
+        assert manager.reconcile_paused() == 0, "已经标成遗留的段不重复计数"
+        rows = client.get(f"/jobs/{job_id}").json()["segments"]
+        assert all(item["queue_paused"] == 1 for item in rows if item["status"] == "queued"), \
+            "核对之后这些段仍不能被本地队列取走"
+        assert any(item["pause_reason"] == "stale" for item in rows if item["status"] == "queued"), \
+            "要看得见：遗留段带着明确的原因"
+        stale = client.get("/handoff/dispatch").json()["dispatch"]["stale"]
+        assert stale["count"] == held and stale["works"] == 1
+        assert stale["jobs"][0]["job_id"] == job_id
+
+        refused = client.post("/handoff/dispatch/stale", json={"action": "随便"})
+        assert refused.status_code == 400
+        released = client.post("/handoff/dispatch/stale", json={"action": "release"}).json()
+        assert released["count"] == held and released["stale"]["count"] == 0
+        rows = client.get(f"/jobs/{job_id}").json()["segments"]
+        assert all(item["queue_paused"] == 0 for item in rows
+                   if item["status"] in ("queued", "running")), \
+            "用户点了「在本机生成」，本地队列才拿得到活"
+        runner.block.clear()
+
+
 def test_starting_the_agent_without_an_address_is_rejected(tmp_path):
     from fastapi.testclient import TestClient
     from voice_workbench.api import create_app

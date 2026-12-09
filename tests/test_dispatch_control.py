@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from types import SimpleNamespace
 
 from voice_workbench.dispatch.hub import MasterHub
@@ -126,10 +127,11 @@ def test_a_dispatch_pause_is_released_once_the_pool_has_nothing_left(tmp_path):
 
 
 def test_reconcile_releases_segments_whose_tasks_all_ended(tmp_path):
-    """账本里全是历史任务（done/cancelled）时，启动核对必须把片段还给本地。
+    """账本里全是历史任务（done/cancelled）时，`hold=False` 必须把片段还给本地。
 
     真实数据里卡住 5000 多段的直接原因：`dispatched_items()` 把历史任务也算成
-    「有人占着」，于是核对永远释放 0 条。
+    「有人占着」，于是核对永远释放 0 条。`hold=False` 是用户显式「清空池子」的
+    语义——活回到本机；启动那条路走 `hold`，见下面两个用例。
     """
     store = Store(tmp_path)
     job = store.create("作品", {"id": "voice-1"}, "fp-1", [{"text": "一"}, {"text": "二"}])
@@ -143,6 +145,7 @@ def test_reconcile_releases_segments_whose_tasks_all_ended(tmp_path):
     manager.store = store
     manager.lock = threading.RLock()
     manager.wake = threading.Event()
+    manager.config = SimpleNamespace(dispatch_release_on_start=lambda: "local")
     manager.handoff = SimpleNamespace(hub=hub)
 
     assert manager.reconcile_paused() == 2
@@ -162,10 +165,127 @@ def test_reconcile_keeps_segments_a_live_task_still_covers(tmp_path):
     manager.store = store
     manager.lock = threading.RLock()
     manager.wake = threading.Event()
+    manager.config = SimpleNamespace(dispatch_release_on_start=lambda: "local")
     manager.handoff = SimpleNamespace(hub=hub)
 
     assert manager.reconcile_paused() == 1
     assert [item["queue_paused"] for item in store.get(job)["segments"]] == [1, 0]
+
+
+def test_startup_reconcile_holds_leftovers_instead_of_generating(tmp_path):
+    """默认（hold）模式下，无人认领的派活段只是「待处理」，不能变成生成指令。
+
+    0.19.14 的启动兜底一次放开 5475 段，本地队列每 0.1 秒轮询一次、不等人点
+    生成，于是程序自己烧了一下午显卡。救活与开算是两件事。
+    """
+    store = Store(tmp_path)
+    job = store.create("作品", {"id": "voice-1"}, "fp-1", [{"text": "一"}, {"text": "二"}])
+    store.pause_segments(job, [1, 2], True)
+
+    manager = object.__new__(Manager)
+    manager.store = store
+    manager.lock = threading.RLock()
+    manager.wake = threading.Event()
+    manager.config = SimpleNamespace(dispatch_release_on_start=lambda: "hold")
+    manager.handoff = SimpleNamespace(hub=MasterHub(tmp_path / "dispatch"))
+
+    assert manager.reconcile_paused() == 2
+    segments = store.get(job)["segments"]
+    assert [item["queue_paused"] for item in segments] == [1, 1], "按住：不能变成自动开算"
+    assert {item["pause_reason"] for item in segments} == {"stale"}, "要看得见，不能隐形卡死"
+    assert store.next(job) is None, "遗留段不能立刻被本地队列取走"
+    assert not manager.wake.is_set(), "hold 模式不该把队列叫醒"
+    assert manager.stale_segments()["count"] == 2
+
+
+def test_leftovers_released_by_an_older_build_are_held_again(tmp_path):
+    """上一版已经把暂停标记清掉的派活段，靠账本证据重新按住。
+
+    0.19.13/0.19.14 的兜底把 `pause_reason` 写成了空，单看片段行分不出
+    「用户本来就想在本机排队」与「这是派给从机的」；派活账本是唯一还能说清
+    来路的记录。
+    """
+    store = Store(tmp_path)
+    job = store.create("作品", {"id": "voice-1"}, "fp-1", [{"text": "一"}, {"text": "二"}])
+    store.pause_segments(job, [1, 2], True)
+    hub = MasterHub(tmp_path / "dispatch")
+    hub.plan("作品", "voice-1", None, [{"idx": 1, "text": "一"}], job=job)
+    task = hub.claim("slave-a", "A")
+    hub.cancel_task(task["id"])
+    # 模拟 0.19.14 已经跑过一次兜底：标记被清空，两段现在都躺在本地队列里。
+    assert store.release_orphan_pauses({}) == 2
+
+    manager = object.__new__(Manager)
+    manager.store = store
+    manager.lock = threading.RLock()
+    manager.wake = threading.Event()
+    manager.config = SimpleNamespace(dispatch_release_on_start=lambda: "hold")
+    manager.handoff = SimpleNamespace(hub=hub)
+
+    assert manager.reconcile_paused() == 1, "只有账本证明派出去过的段才被按住"
+    segments = {item["idx"]: item for item in store.get(job)["segments"]}
+    assert segments[1]["pause_reason"] == "stale"
+    assert segments[2]["pause_reason"] is None and segments[2]["queue_paused"] == 0
+    taken_job, item = store.next(job)
+    assert item["idx"] == 2, "没派活证据的那一段仍按用户自己的排队处理"
+
+
+def test_local_retry_after_a_discard_is_not_held_again(tmp_path):
+    """用户后来在本机点过重试/继续生成的，不能被启动兜底再次按住。"""
+    store = Store(tmp_path)
+    job = store.create("作品", {"id": "voice-1"}, "fp-1", [{"text": "一"}])
+    hub = MasterHub(tmp_path / "dispatch")
+    hub.plan("作品", "voice-1", None, [{"idx": 1, "text": "一"}], job=job)
+    task = hub.claim("slave-a", "A")
+    hub.cancel_task(task["id"])
+    # 归还本地（清空池子 / 继续生成 / 重试 都算一次本地请求）
+    store.pause_segments(job, [1], True)
+    store.pause_segments(job, [1], False)
+
+    manager = object.__new__(Manager)
+    manager.store = store
+    manager.lock = threading.RLock()
+    manager.wake = threading.Event()
+    manager.config = SimpleNamespace(dispatch_release_on_start=lambda: "hold")
+    manager.handoff = SimpleNamespace(hub=hub)
+
+    assert manager.reconcile_paused() == 0, "本地请求晚于派活撤销，用户的话算数"
+    assert store.next(job) is not None
+
+
+def test_stale_segments_can_be_released_or_cancelled(tmp_path):
+    """遗留段只有两个出口：在本机生成 / 取消这些段。"""
+    store = Store(tmp_path)
+    job = store.create("作品", {"id": "voice-1"}, "fp-1", [{"text": "一"}, {"text": "二"}])
+    store.pause_segments(job, [1, 2], True)
+    assert store.release_orphan_pauses({}, hold=True) == 2
+
+    manager = object.__new__(Manager)
+    manager.store = store
+    manager.lock = threading.RLock()
+    manager.wake = threading.Event()
+
+    summary = manager.stale_segments()
+    assert summary["count"] == 2 and summary["works"] == 1
+    assert summary["jobs"][0]["job_id"] == job
+
+    assert manager.release_stale() == 2
+    segments = store.get(job)["segments"]
+    assert all(item["queue_paused"] == 0 for item in segments)
+    assert all(item["local_request"] for item in segments), "放行要记成一次本地请求"
+    old = time.time() - 600          # 派活任务是在放行之前被撤掉的
+    assert store.release_orphan_pauses({}, hold=True,
+                                       stranded={job: {1: old, 2: old}}) == 0, \
+        "放行过的段下次启动不能再被按住"
+    taken_job, item = store.next(job)
+    assert taken_job["id"] == job, "放行后本地队列必须真的能捡到活"
+    store.finish(job, item["idx"])
+
+    store.pause_segments(job, [2], True)
+    assert store.release_orphan_pauses({}, hold=True) == 1
+    assert manager.cancel_stale() == 1
+    assert store.get(job)["segments"][1]["status"] == "cancelled"
+    assert manager.stale_segments()["count"] == 0
 
 
 def test_manager_pause_wires_hub_and_local_queue(tmp_path):

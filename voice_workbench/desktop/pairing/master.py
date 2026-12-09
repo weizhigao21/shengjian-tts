@@ -177,6 +177,34 @@ class MasterPanel(QWidget):
         pool_actions_layout.addWidget(self.clear_button)
         self.pool_card.layout().addWidget(pool_actions)
 
+        # 派活遗留段：派给过从机、结果没回来、池子里已经没有任务认领它们。
+        # 以前这批段会在下次开机时被自动解除暂停——于是「没点生成却自己算了几千
+        # 段」。现在它们停在这儿等一次明确的选择，数量必须让人看见，不然就只是
+        # 换了个地方卡住。没有遗留段时整块隐藏，不占位、不加方框。
+        self.stale_count = 0
+        self.stale_note = label("", "hint")
+        self.stale_note.setWordWrap(True)
+        self.stale_note.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        self.stale_note.hide()
+        self.pool_card.layout().addWidget(self.stale_note)
+        self.stale_row = QWidget()
+        stale_layout = QHBoxLayout(self.stale_row)
+        stale_layout.setContentsMargins(18, 0, 18, 12)
+        stale_layout.setSpacing(8)
+        stale_layout.addStretch()
+        self.stale_release_button = button("在本机生成", lambda: self.resolve_stale("release"),
+                                           "play", "ghost")
+        self.stale_release_button.setToolTip(
+            "这些片段改由本机批量引擎计算：会排进本机队列，按当前并发一档一档算。")
+        stale_layout.addWidget(self.stale_release_button)
+        self.stale_cancel_button = button("取消这些段", lambda: self.resolve_stale("cancel"),
+                                          "close", "ghost")
+        self.stale_cancel_button.setToolTip(
+            "既不派从机、也不在本机算。作品里已经生成的部分不受影响，之后仍可单独重试。")
+        stale_layout.addWidget(self.stale_cancel_button)
+        self.stale_row.hide()
+        self.pool_card.layout().addWidget(self.stale_row)
+
         layout.addWidget(self.pool_card)
 
         # -- ③ 已连的设备 --------------------------------------------------
@@ -421,6 +449,53 @@ class MasterPanel(QWidget):
         self.owner.call(lambda client: checked(client.post("/handoff/dispatch/clear")),
                         done, failed)
 
+    def _render_stale(self, stale):
+        """遗留段那一行：有多少段在等用户决定，在哪个作品里。"""
+        info = stale if isinstance(stale, dict) else {}
+        count = int(info.get("count") or 0)
+        self.stale_count = count
+        if not count:
+            self.stale_note.hide()
+            self.stale_row.hide()
+            return
+        works = int(info.get("works") or 0)
+        name = str((info.get("jobs") or [{}])[0].get("title") or "").strip()
+        text = f"{count} 段派过活但结果没回来，已停在队列外等你决定"
+        if name and works:
+            text += f"（{works} 个作品，最多的一批在「{name[:22]}」）"
+        self.stale_note.setText(text)
+        self.stale_note.setToolTip(
+            "上一次派给从机的片段，从机没算完或结果没回传。程序不会替你决定在本机重算："
+            "「在本机生成」把它们交给本机批量引擎；「取消这些段」则整批不算，"
+            "作品里已生成的部分不受影响。")
+        self.stale_note.show()
+        self.stale_row.setVisible(count > 0)
+
+    def resolve_stale(self, action):
+        """遗留段的两个出口：在本机生成 / 取消这些段。"""
+        if not self.stale_count:
+            return
+        for control in (self.stale_release_button, self.stale_cancel_button):
+            control.setEnabled(False)
+
+        def done(result):
+            for control in (self.stale_release_button, self.stale_cancel_button):
+                control.setEnabled(True)
+            count = int(result.get("count") or 0)
+            self.dispatch_label.setText(
+                f"{'已交给本机生成' if action == 'release' else '已取消'} {count} 段遗留片段。"
+                if count else "这些片段已经被处理过了（可能另一个入口刚点过）。")
+            self.poll()
+
+        def failed(message):
+            for control in (self.stale_release_button, self.stale_cancel_button):
+                control.setEnabled(True)
+            self.dispatch_label.setText("处理遗留片段失败：" + str(message))
+
+        self.owner.call(lambda client: checked(client.post("/handoff/dispatch/stale",
+                                                           json={"action": action})),
+                        done, failed)
+
     def retry_failed(self):
         """把失败的批次放回池子；已经交回的条目不重算。"""
         ids = list(self.failed_ids)
@@ -503,6 +578,9 @@ class MasterPanel(QWidget):
             self.local_check.setChecked(snapshot.get("master_worker") is not False)
             self.local_check.blockSignals(False)
         self._render_local_worker(snapshot)
+        # 遗留段这一行与「派过多少活」无关：池子空了（total=0）时更要看得见，
+        # 所以放在下面那个提前 return 之前。
+        self._render_stale(snapshot.get("stale"))
         if not total:
             # 没派过活：这一行是「下一步做什么」，不是空状态。
             self.dispatch_label.setText("还没有派过活。从主界面打开一个作品，点这里派发。")

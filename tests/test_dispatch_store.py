@@ -291,6 +291,29 @@ def test_active_items_ignores_tasks_that_already_ended(tmp_path):
     assert hub.active_items() == {"job-1": [2]}, "已取消的 1 号任务不能再算成「有人认领」"
 
 
+def test_stranded_times_reports_tasks_that_never_delivered(tmp_path):
+    """账本里 cancelled / failed 的任务，是「这段派出去过、结果没回来」的唯一证据。
+
+    0.19.13 之前没有 `pause_reason`，0.19.14 的兜底又把标记清空——片段行本身
+    已经说不出自己的来路。启动核对要靠这份证据决定「按住等用户」还是「照常开算」。
+    """
+    hub = MasterHub(tmp_path / "dispatch")
+    hub.plan("作品", "voice-1", None,
+             [{"idx": 1, "text": "一"}, {"idx": 2, "text": "二"}], chunk=1, job="job-1")
+    hub.plan("自测", "voice-1", None, [{"idx": 1, "text": "一"}], chunk=1)  # 不挂作品
+    first = hub.claim("slave-a", "STUDIO")
+    hub.cancel_task(first["id"])
+    stranded = hub.stranded_times()
+
+    assert set(stranded) == {"job-1"}, "自测任务不挂在作品上，不该出现在遗留证据里"
+    assert set(stranded["job-1"]) == {1}, "还在跑的 2 号任务不算遗留"
+    assert stranded["job-1"][1] > 0, "要带撤销时间，才能和用户的本地请求比先后"
+    assert hub.snapshot()["stale"]["count"] == 0, "没注入 provider 时给零，不要炸界面"
+
+    hub.stale_provider = lambda: {"count": 7, "works": 2, "jobs": []}
+    assert hub.snapshot()["stale"]["count"] == 7, "任务池那一行读的就是这个数"
+
+
 def test_clearing_the_pool_empties_the_ledger_and_announces_the_jobs(tmp_path):
     """界面上的「清空池子」：池子回到零，账本也一起清，并把作品号交给本地队列放行。"""
     hub = MasterHub(tmp_path / "dispatch")

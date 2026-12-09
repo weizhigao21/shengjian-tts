@@ -79,6 +79,9 @@ class Manager(BatchExecution, InferenceTelemetry):
         from .dispatch.adopter import ResultAdopter
         self.result_adopter = ResultAdopter(self)
         self.handoff.hub.on_result = self.result_adopter.adopt
+        # 上次进程被杀时「正在算」的段先回到排队状态，再谈归属：不先做这一步，
+        # 下面几轮清理看不到它们，它们会绕过遗留判定被本地队列直接捡走。
+        self.store.recover()
         # 上一次进程留下的排队任务不再自动派：调用方已经走了，结果没人接。
         # 对外批量任务直接清掉；用户作品只撤派活，不动作品数据，片段仍可在
         # 界面里重新派发/继续生成。
@@ -86,13 +89,17 @@ class Manager(BatchExecution, InferenceTelemetry):
         # 回执作废（任务换了 epoch / 被取消）时，把那一小段还给本地队列。
         # 不还的话，它停在「派活暂停」上：本地队列不取、池子也不再派。
         self.handoff.hub.on_release = self.resume_items
+        # 任务池那一行要报「还有多少段在等你决定」，数量在作品库里，hub 够不到。
+        self.handoff.hub.stale_provider = self.stale_segments
         self._discard_old_jobs(self.handoff.hub.discard_restored())
         # 没进过派活池、但还挂在本地队列里的隐藏批量任务也属于上一次会话：
         # 没有调用方等结果了，启动时一并清掉，避免本地工人/批量后端又捡起来。
         for job_id in self.store.hidden_job_ids(active_only=True):
             self._discard_old_jobs([job_id])
-        # 全库兜底：以前几轮丢弃留下的「派活暂停」片段（池子里早已没有任务）
-        # 在这里一次性还给本地队列，不必等用户手动清空任务池。
+        # 全库兜底：以前几轮丢弃留下的「派活暂停」片段（池子里早已没有任务）。
+        # 默认只把它们标成待处理（`dispatch.release_on_start=hold`），不替用户
+        # 决定「这批在本机算」——0.19.14 就是在这里一次性放开 5475 段，开机自己
+        # 烧了一下午显卡。
         self.reconcile_paused()
         # 旧会话清理完再启动回填队列：否则启动瞬间会把上一次已经丢弃的
         # 隐藏任务音频又装回作品。
@@ -107,7 +114,8 @@ class Manager(BatchExecution, InferenceTelemetry):
         self.local_worker = LocalWorker(self)
         # 反过来那条路：这台电脑从别处拉。两端都在界面里点，不必再走浏览器。
         self.pull = PullState(self.root, project_root() if frozen() else None)
-        self.store.recover()
+        # `store.recover()` 已经提前到清理旧会话之前，这里不能再调一次：
+        # 遗留判定会把 recover 出来的段认成待处理，跑两遍等于来回改标记。
         self.thread = threading.Thread(target=self._work, name="voice-queue", daemon=True)
         self.thread.start()
         self.batch.setup.ensure_scan()
@@ -243,18 +251,46 @@ class Manager(BatchExecution, InferenceTelemetry):
             self.store.pause_generation(job_id, generation, paused, keep_paused=keep)
             self.wake.set()
 
-    def _discard_old_jobs(self, job_ids):
+    def release_mode(self):
+        """遗留段怎么处理：`hold`=标成待处理（默认），`local`=直接回本地队列开算。
+
+        单独拿出来是因为有两个入口要用同一把尺：启动核对与丢弃旧会话任务。
+        配置读不出来时按 `hold`——不确定用户想要什么的时候，不要自己烧显卡。
+        """
+        config = getattr(self, "config", None)
+        if config is None:
+            return "hold"
+        try:
+            return config.dispatch_release_on_start()
+        except Exception:               # noqa: BLE001 - 配置坏了也不能开算
+            return "hold"
+
+    def _hub_coverage(self, hub):
+        """池子里现在真的还占着哪些段。老 FakeHub 没这个方法时当作「没人占」。"""
+        getter = getattr(hub, "active_items", None)
+        return getter() if callable(getter) else None
+
+    def _hub_stranded(self, hub):
+        """账本里「派出去过、结果没回来」的证据，`{job: {idx: 撤销时间}}`。"""
+        getter = getattr(hub, "stranded_times", None)
+        return getter() if callable(getter) else None
+
+    def _discard_old_jobs(self, job_ids, hold=None):
         """任务池丢弃旧会话后，清理对应 job。
 
         隐藏批量任务（外部程序提交）已经没有调用方等结果，直接删掉记录，
         避免以后 resume 时又被本地队列捡起来；用户作品不动数据，但**必须把
-        因派活而暂停的片段还给本地队列**——任务已经丢了，片段如果继续
+        因派活而暂停的片段从死状态里救出来**——任务已经丢了，片段如果继续
         `queue_paused=1`，本地不取、池子也不再派，谁都不会再算它。真实账本
         里这样卡住过 5000 多段，只能等用户手动清空任务池。
 
-        归还只动 `pause_reason='dispatch'` 的行：用户自己按的暂停不动。
+        救出来的默认做法是标成待处理（`pause_reason='stale'`），不是立刻在本机
+        生成：这些段本来就是派给从机的，替用户决定「那这台机器算吧」会在他没
+        碰过界面的情况下烧掉几小时 GPU。
         """
         hub = getattr(getattr(self, "handoff", None), "hub", None)
+        hold_mode = (self.release_mode() == "hold") if hold is None else bool(hold)
+        stranded = self._hub_stranded(hub) if hold_mode else None
         released = 0
         for job_id in job_ids or []:
             if hub is not None and any(
@@ -270,29 +306,57 @@ class Manager(BatchExecution, InferenceTelemetry):
                 self.store.purge_hidden(job_id)
                 continue
             released += self.store.release_orphan_pauses(
-                hub.active_items() if hub is not None else None, jobs=[job_id])
+                self._hub_coverage(hub), jobs=[job_id], hold=hold_mode, stranded=stranded)
         if released:
-            print(f"[dispatch] {released} 段因派活任务丢弃而还给本地队列", flush=True)
-            self.wake.set()
+            print(f"[dispatch] {released} 段因派活任务丢弃被"
+                  + ("标成待处理：在本机生成还是取消，等你在任务池里点" if hold_mode
+                     else "还给本地队列"), flush=True)
+            if not hold_mode:
+                self.wake.set()
         return released
 
-    def reconcile_paused(self):
-        """全库兜底：因派活暂停、但池子里没有任务占着的片段，还给本地队列。
+    def reconcile_paused(self, hold=None):
+        """全库兜底：因派活暂停、但池子里没有任务占着的片段，不能再是死状态。
 
-        不变式：池子里没有活跃任务 ⇔ 片段不得保持 `queue_paused=1`。启动时
-        与清空任务池后各跑一次，把以前几轮遗留的「卡死片段」收回来。
+        不变式：池子里没有活跃任务 ⇔ 片段不得既「派活暂停」又没人管。启动时与
+        清空任务池后各跑一次。`hold` 缺省时按配置 `dispatch.release_on_start`
+        决定：默认标成待处理（等用户点），`local` 才直接回本地队列开算。
+        「清空池子」是用户显式动作，那边传 `hold=False`。
         """
         hub = getattr(getattr(self, "handoff", None), "hub", None)
+        hold_mode = (self.release_mode() == "hold") if hold is None else bool(hold)
         try:
-            released = self.store.release_orphan_pauses(
-                hub.active_items() if hub is not None else None)
+            handled = self.store.release_orphan_pauses(
+                self._hub_coverage(hub), hold=hold_mode,
+                stranded=self._hub_stranded(hub) if hold_mode else None)
         except Exception as exc:               # noqa: BLE001 - 兜底失败不能拦住启动
             print(f"[dispatch] 核对派活暂停失败：{exc}", flush=True)
             return 0
+        if handled:
+            print(f"[dispatch] {handled} 段派活遗留，"
+                  + ("已标成待处理（任务池里可一键在本机生成 / 取消）" if hold_mode
+                     else "已重新交给本地队列"), flush=True)
+            if not hold_mode:
+                self.wake.set()
+        return handled
+
+    def stale_segments(self):
+        """任务池那一行与接口要读的「还有多少段在等你决定」，按作品给出分布。"""
+        try:
+            return self.store.stale_summary()
+        except Exception as exc:               # noqa: BLE001 - 一个读数不该带倒服务
+            return {"count": 0, "works": 0, "jobs": [], "error": str(exc)}
+
+    def release_stale(self, jobs=None):
+        """用户点了「在本机生成」：放开这些遗留段，本地队列立刻能捡到活。"""
+        released = self.store.release_stale(jobs)
         if released:
-            print(f"[dispatch] {released} 段重新交给本地队列", flush=True)
             self.wake.set()
         return released
+
+    def cancel_stale(self, jobs=None):
+        """用户点了「取消这些段」：既不派从机也不在本机算，作品状态跟着刷新。"""
+        return self.store.cancel_stale(jobs)
 
     def resume_items(self, job_id, idxs):
         """把指定片段还给本地队列（回执作废 / 清空池子时用）。"""

@@ -147,6 +147,17 @@ class ConfigStore:
         """新提交的片段自动派给在线从机。默认关：开连接不等于愿意把活都交出去。"""
         return self.dispatch_settings().get("auto") is True
 
+    def dispatch_release_on_start(self):
+        """启动核对遇到「派活遗留段」时的做法：`hold`（默认）还是 `local`。
+
+        - `hold`：把段标成 `pause_reason='stale'`，仍按住不取，界面上报数量，
+          由用户点「在本机生成」或「取消这些段」。救活与开算是两件事。
+        - `local`：沿用 0.19.14 的行为，直接解除暂停让本地队列算。上一次会话
+          把整批活派给了从机、这次开机却在本机烧显卡，就是这个值造成的困惑。
+        """
+        value = str(self.dispatch_settings().get("release_on_start") or "").strip().lower()
+        return value if value in ("hold", "local") else "hold"
+
     def save_dispatch(self, patch):
         """合并进 dispatch 段——只写传入的键，别的（protocol/chunk）原样保留。"""
         with self.lock:

@@ -139,10 +139,34 @@ def dispatch_clear(request: Request):
     m.handoff.hub.reset()
     resumed = m.resume_dispatched(mapping)
     # 快照外的漏网片段（历史遗留、清空前就已被取消的任务）也一并放开：
-    # 池子已空，任何「派活暂停」都没有存在理由。
-    released = m.reconcile_paused()
+    # 池子已空，任何「派活暂停」都没有存在理由。这里是用户显式点的「清空池子」，
+    # 语义就是「活回到本机」，所以 hold=False——启动核对那条路才按配置按住。
+    # 已经标成遗留（stale）的行不动：那些要等用户在界面上选。
+    released = m.reconcile_paused(hold=False)
     return {"dispatch": m.handoff.hub.snapshot(), "resumed": resumed,
             "released": released}
+
+
+@router.post("/handoff/dispatch/stale")
+def dispatch_stale(body: dict, request: Request):
+    """处理派活遗留段：`action=release` 在本机生成，`action=cancel` 取消这些段。
+
+    遗留段是「派给从机、结果没回来、现在谁都不管」的片段。0.19.14 把它们的
+    兜底做法写成了「解除暂停 = 本机开算」，于是重启后程序会在没人点生成的
+    情况下自己算几千段。现在它们停在这里等一次明确的选择。
+    """
+    m = manager(request)
+    action = str(body.get("action") or "").strip().lower()
+    jobs = [str(job) for job in (body.get("jobs") or []) if job] or None
+    if action == "release":
+        count = m.release_stale(jobs)
+    elif action == "cancel":
+        count = m.cancel_stale(jobs)
+    else:
+        raise VoiceError("DISPATCH_BAD_REQUEST", "action 只能是 release 或 cancel",
+                         stage="遗留片段")
+    return {"action": action, "count": count, "stale": m.stale_segments(),
+            "dispatch": m.handoff.hub.snapshot()}
 
 
 # -- 自测 -------------------------------------------------------------------

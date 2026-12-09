@@ -98,9 +98,15 @@ class Store:
                          "inference_mode": "TEXT NOT NULL DEFAULT 'auto'", "inference": "TEXT",
                          "queue_paused": "INTEGER NOT NULL DEFAULT 0",
                          # 谁按下的暂停：dispatch=派活池占着、manual=用户按的、
-                         # hidden=对外批量全局暂停。只有 dispatch 允许在池子清空
-                         # 后被自动放开；用户按下的暂停必须活过重启。
-                         "pause_reason": "TEXT"},
+                         # hidden=对外批量全局暂停、stale=派出去过但结果没回来、
+                         # 等用户在任务池里选「在本机生成」还是「取消」。
+                         # dispatch 可以被兜底接管；stale 只能由用户明确放行；
+                         # 用户按下的暂停（manual）必须活过重启。
+                         "pause_reason": "TEXT",
+                         # 最近一次「用户在本地要过这一段」的时间：重试、恢复某一代、
+                         # 清空池子归还、放行遗留段。启动核对靠它判断一段遗留的派活
+                         # 是不是已经被用户接管过，接管过的不再按住。
+                         "local_request": "REAL"},
         }.items():
             existing = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
             for name, declaration in fields.items():
@@ -533,7 +539,9 @@ class Store:
 
     def requeue(self, job_id, index):
         with self.lock, self.db:
-            self.db.execute("UPDATE segments SET status='queued',error=NULL WHERE job_id=? AND idx=? AND status='running'", (job_id, index))
+            self.db.execute("""UPDATE segments SET status='queued',error=NULL,local_request=?
+                               WHERE job_id=? AND idx=? AND status='running'""",
+                            (time.time(), job_id, index))
             self._refresh(job_id)
 
     def pause_generation(self, job_id, generation, paused, keep_paused=None, reason="manual"):
@@ -553,8 +561,9 @@ class Store:
                     (str(reason or "manual"), job_id, generation))
                 return bool(cursor.rowcount)
             cursor = self.db.execute(
-                """UPDATE segments SET queue_paused=0, pause_reason=NULL WHERE job_id=? AND generation=?""",
-                (job_id, generation))
+                """UPDATE segments SET queue_paused=0, pause_reason=NULL, local_request=?
+                   WHERE job_id=? AND generation=?""",
+                (time.time(), job_id, generation))
             changed = bool(cursor.rowcount)
             idxs = sorted({int(idx) for idx in (keep_paused or [])})
             for start in range(0, len(idxs), 900):
@@ -579,54 +588,138 @@ class Store:
         if not idxs:
             return 0
         with self.lock, self.db:
+            # 归还本地（paused=False）就是一次本地请求：`COALESCE` 让「暂停」
+            # 这一路不覆盖已有的时间戳。
             cursor = self.db.executemany(
-                """UPDATE segments SET queue_paused=?, pause_reason=?
+                """UPDATE segments SET queue_paused=?, pause_reason=?,
+                          local_request=COALESCE(?, local_request)
                    WHERE job_id=? AND idx=? AND status='queued'""",
-                [(int(paused), (str(reason or "dispatch") if paused else None), job_id, idx)
-                 for idx in idxs])
+                [(int(paused), (str(reason or "dispatch") if paused else None),
+                  (None if paused else time.time()), job_id, idx) for idx in idxs])
             return cursor.rowcount
 
-    def release_orphan_pauses(self, covered=None, jobs=None):
-        """把所有「因派活而暂停、现在池子里已经没人认领」的片段放开。
+    def release_orphan_pauses(self, covered=None, jobs=None, hold=False, stranded=None):
+        """把「池子里已经没人认领」的派活片段从死状态里救出来。
 
-        这是「生成完被丢掉」那个死循环的兜底：任务被丢弃/取消后，片段如果
-        一直保持 `queue_paused=1`，本地队列（`next` 只取 0）不取、派活池又
-        没有这条任务，谁都不会再算它。池子里没有活跃任务覆盖的 idx 必须回到
-        本地队列，否则它只能等到用户手动清空任务池。
+        **救出来**（不再是本地不取、池里不管的死状态）和**立刻在本机开算**是两件
+        事，以前被写成了一件：0.19.14 启动兜底一次性把 5475 段解除暂停，等价于
+        替用户下了 5475 条生成指令，程序自己烧了一下午显卡。
 
-        `covered` 是 `{job_id: [idx]}`（`hub.dispatched_items()`）；`jobs` 限定
-        只处理这几个作品，不给就全库扫。只动 `pause_reason='dispatch'` 的行：
-        用户自己暂停的（manual）与对外批量全局暂停的（hidden）都不在此列。
+        - `hold=False`：原语义，解除暂停、本地队列接着算。「清空池子」这类用户
+          显式动作走它。
+        - `hold=True`：改写成 `pause_reason='stale'`（仍 `queue_paused=1`，本地不
+          取），数量由界面/接口报出来，用户点「在本机生成」或「取消这些段」。
+        - `stranded` 是 `{job: {idx: 撤销时间}}`（`hub.stranded_times()`）：账本
+          证明「这一段派出去过、结果没回来」。hold 模式下用它兜住已经被上一版
+          清掉暂停标记的遗留段——那些段现在正被本地当活干。用户在那之后又在
+          本机要过（`local_request` 晚于撤销时间）的不按住，尊重用户的重试。
+
+        `covered` 是活跃任务占着的 `{job_id: [idx]}`（不能动）；`jobs` 限定只处理
+        这几个作品，不给就全库扫。用户自己按的暂停（`manual`）、对外批量的全局
+        暂停（`hidden`）与已经标成 `stale` 的遗留段始终不在自动范围内——遗留段
+        只有两个出口：用户点「在本机生成」（`release_stale`）或「取消这些段」
+        （`cancel_stale`），或者用户恢复这一代生成（`pause_generation`）。
         """
         scope = {str(job) for job in (jobs or []) if job}
         keep = {str(job): {int(idx) for idx in (idx_list or [])}
                 for job, idx_list in (covered or {}).items()}
+        stranded_map = {str(job): {int(idx): float(ts or 0) for idx, ts in (mapping or {}).items()}
+                        for job, mapping in (stranded or {}).items()}
         with self.lock, self.db:
-            clause = ["status='queued'", "queue_paused=1",
+            clause = ["status='queued'",
                       "(pause_reason IS NULL OR pause_reason='dispatch')"]
-            params = []
+            params: list = []
             if scope:
                 marks = ",".join("?" for _ in scope)
                 clause.append(f"job_id IN ({marks})")
                 params.extend(sorted(scope))
             rows = self.db.execute(
-                "SELECT job_id, idx FROM segments WHERE " + " AND ".join(clause), params).fetchall()
-            released = []
-            for job_id, idx in rows:
-                job_id, idx = str(job_id), int(idx)
+                "SELECT job_id, idx, queue_paused, pause_reason, local_request FROM segments WHERE "
+                + " AND ".join(clause), params).fetchall()
+            held, released = [], []
+            for row in rows:
+                job_id, idx = str(row["job_id"]), int(row["idx"])
                 if idx in keep.get(job_id, ()):
-                    continue            # 池子里还有任务占着这一段，继续按住
-                released.append((job_id, idx))
+                    continue                        # 池子里还有任务占着这一段
+                if row["queue_paused"]:
+                    (held if hold else released).append((job_id, idx))
+                    continue
+                if not hold:
+                    continue                        # 旧语义只动「暂停着」的行
+                revoked = stranded_map.get(job_id, {}).get(idx)
+                if revoked is None:
+                    continue                        # 没派活证据：这就是用户自己的排队
+                stamp = row["local_request"]
+                if stamp and float(stamp) > revoked:
+                    continue                        # 用户后来在本机重试过
+                held.append((job_id, idx))
+            for job_id, idx in held:
+                self.db.execute("""UPDATE segments SET queue_paused=1, pause_reason='stale'
+                                   WHERE job_id=? AND idx=? AND status='queued'""", (job_id, idx))
             for job_id, idx in released:
-                self.db.execute(
-                    """UPDATE segments SET queue_paused=0, pause_reason=NULL
-                       WHERE job_id=? AND idx=? AND status='queued'""", (job_id, idx))
+                self.db.execute("""UPDATE segments SET queue_paused=0, pause_reason=NULL
+                                   WHERE job_id=? AND idx=? AND status='queued'""", (job_id, idx))
             # 已经结束的段（done / cancelled）还挂着暂停标记是纯死状态：不会再被
             # 取活，却会和「还有多少段被按住」对不上账。顺手清掉。
             self.db.execute(
                 """UPDATE segments SET queue_paused=0, pause_reason=NULL
                    WHERE queue_paused=1 AND status IN ('done','cancelled')""")
-            return len(released)
+            return len(held) + len(released)
+
+    def _stale_where(self, jobs):
+        """遗留段的过滤条件；只算还没被删的作品。"""
+        where = ["status='queued'", "pause_reason='stale'",
+                 "job_id IN (SELECT id FROM jobs WHERE deleted=0)"]
+        params: list = []
+        scope = sorted({str(job) for job in (jobs or []) if job})
+        if scope:
+            where.insert(2, f"job_id IN ({','.join('?' for _ in scope)})")
+            params.extend(scope)
+        return " AND ".join(where), params
+
+    def stale_summary(self, limit_jobs=8):
+        """「派活遗留」段的总数与按作品分布，给任务池那一行与接口用。"""
+        with self.lock:
+            rows = self.db.execute(
+                f"""SELECT job_id, COUNT(*) n FROM segments
+                    WHERE {self._stale_where(None)[0]} GROUP BY job_id ORDER BY n DESC""").fetchall()
+            wanted = {str(row["job_id"]) for row in rows[:max(0, int(limit_jobs))]}
+            titles = {}
+            if wanted:
+                marks = ",".join("?" for _ in wanted)
+                for row in self.db.execute(f"SELECT id, title FROM jobs WHERE id IN ({marks})",
+                                           sorted(wanted)):
+                    titles[row["id"]] = row["title"]
+            return {"count": sum(int(row["n"]) for row in rows), "works": len(rows),
+                    "jobs": [{"job_id": str(row["job_id"]), "count": int(row["n"]),
+                              "title": titles.get(str(row["job_id"]), "")}
+                             for row in rows[:max(0, int(limit_jobs))]]}
+
+    def release_stale(self, jobs=None):
+        """放行遗留段：改成「在本机生成」，并记下这是一次本地请求。"""
+        where, params = self._stale_where(jobs)
+        with self.lock, self.db:
+            job_ids = [str(row["job_id"]) for row in self.db.execute(
+                f"SELECT DISTINCT job_id FROM segments WHERE {where}", params)]
+            count = self.db.execute(
+                f"UPDATE segments SET queue_paused=0, pause_reason=NULL, local_request=? "
+                f"WHERE {where}", (time.time(), *params)).rowcount
+            for job_id in job_ids:
+                self._refresh(job_id)
+            return count
+
+    def cancel_stale(self, jobs=None):
+        """取消遗留段：这一段既不派从机也不算本机，作品状态跟着刷新。"""
+        where, params = self._stale_where(jobs)
+        with self.lock, self.db:
+            job_ids = [str(row["job_id"]) for row in self.db.execute(
+                f"SELECT DISTINCT job_id FROM segments WHERE {where}", params)]
+            count = self.db.execute(
+                f"UPDATE segments SET status='cancelled', queue_paused=0, pause_reason=NULL "
+                f"WHERE {where}", params).rowcount
+            for job_id in job_ids:
+                self._refresh(job_id)
+            return count
 
     def generation_progress(self, job_id, generation, pending=False):
         """Compact completion feed; never deserialize all voice/model snapshots.

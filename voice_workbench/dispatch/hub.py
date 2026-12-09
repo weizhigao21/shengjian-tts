@@ -96,6 +96,9 @@ class MasterHub:
         # 被丢掉时，音频不能装回作品，但片段如果继续停在「派活暂停」，
         # 本地不取、池子也不再派——谁都不会再算它。由 Manager 注入。
         self.on_release = None
+        # 遗留段的数量来自作品库（`segments.pause_reason='stale'`），hub 够不到
+        # 那一张表，所以由 Manager 注入一个只读回调，snapshot 里带出去给界面。
+        self.stale_provider = None
         # `returned` 是界面读的旧形状，只放 adopted/skipped；v3 的计数单独记，
         # 免得为了多两个数字去改一个已经被界面与测试依赖的契约。
         self.stats = {"adopted": 0, "skipped": 0}
@@ -695,6 +698,31 @@ class MasterHub:
                 idxs = mapping.setdefault(job, set())
                 idxs.update(int(item["idx"]) for item in task.get("items") or [])
             return {job: sorted(idxs) for job, idxs in mapping.items()}
+
+    def stranded_times(self):
+        """账本里「派出去过、结果没回来」的证据：`{job: {idx: 撤销时间}}`。
+
+        只算 cancelled / failed——这两种状态的任务没有把音频交回来（交回来的
+        会是 done）。主端重启后 `active_items()` 是空的，光看池子无法区分
+        「这段用户本来就想在本机算」与「这段是派给从机的、被上次会话丢掉」。
+        0.19.13 之前 `pause_reason` 还不存在，0.19.14 的启动兜底又把标记清成了
+        空——账本是唯一还能说清来路的记录，用它把遗留段重新按住。
+        """
+        with self.lock:
+            mapping: dict[str, dict[int, float]] = {}
+            for task in self.tasks.values():
+                if task["state"] not in (p.CANCELLED, p.FAILED):
+                    continue
+                job = str(task.get("job") or "")
+                if not job:
+                    continue        # 自测任务不挂在作品上
+                stamps = mapping.setdefault(job, {})
+                stamp = float(task.get("updated") or 0)
+                for item in task.get("items") or []:
+                    idx = int(item["idx"])
+                    if stamp >= stamps.get(idx, 0):
+                        stamps[idx] = stamp
+            return mapping
 
     def cancel_job(self, job: str) -> int:
         """作品取消了：池子里它的任务全部撤下，包括正在远端跑的那一批。
@@ -1658,7 +1686,7 @@ class MasterHub:
             throughput = max((task.get("metrics") or {} for task in tasks
                               if task.get("metrics")), key=lambda m: float(m.get("committed") or 0),
                              default=None)
-            return {"counts": counts, "total": len(tasks), "slaves": list(slaves.values()),
+            view = {"counts": counts, "total": len(tasks), "slaves": list(slaves.values()),
                     "paused": bool(self.paused),
                     "paused_jobs": sorted(self.paused_jobs),
                     # 连着的从机（含手上没活的）：主端界面据此区分「没人连」与
@@ -1691,6 +1719,12 @@ class MasterHub:
                     "partial": sum(1 for task in tasks if task.get("partial")),
                     "failed": [{"id": task["id"], "error": task["error"]}
                                for task in tasks if task["state"] == p.FAILED][:5]}
+        # 遗留段（派出去过、结果没回来、等你决定在本机算不算）的数量在作品库里，
+        # hub 够不到那张表，所以由 Manager 注入只读回调。放在 hub 锁外取，避免
+        # 「hub 锁 → store 锁」与其它入口的加锁顺序相反。
+        view["stale"] = (self.stale_provider() if callable(self.stale_provider)
+                         else {"count": 0, "works": 0, "jobs": []})
+        return view
 
     def task_list(self, job: str = "", state: str = "") -> list:
         """按作品/状态筛任务（只读副本），给界面上的重派/取消入口用。"""
