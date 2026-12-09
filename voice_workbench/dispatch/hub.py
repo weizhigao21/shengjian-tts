@@ -88,6 +88,11 @@ class MasterHub:
         # 暂停把池子永久冻住。`paused_jobs` 是作品级暂停，清空池子时一起清。
         self.paused = False
         self.paused_jobs: set[str] = set()
+        # 下发给从机的短命令（cancel/pause）。任务状态仍是权威，命令只是让
+        # 正在跑的本地批立刻停，不必等下一次 lost/租约到期。内存即可：主端
+        # 重启后靠任务状态与租约恢复，命令丢失不会让任务永久卡住。
+        self.commands: dict[str, list[dict]] = {}
+        self._command_seq = 0
         # 连上来的从机。为什么单独记：手上没活的时候它也必须被看得见，
         # 否则主端只能从「running」猜有没有人连着，空池子时显示「没有从机」——
         # 而人刚在那台电脑上点了「连接」。
@@ -239,6 +244,53 @@ class MasterHub:
             task["error"] = reason
         self._save(task)
 
+    def queue_command(self, slave: str, action: str, run: str = "", epoch=0, reason: str = "") -> dict:
+        """给某台从机排一条短命令；同 run/epoch/action 去重，避免反复点暂停刷屏。"""
+        slave, action = str(slave or ""), str(action or "").strip().lower()
+        if not slave or action not in ("cancel", "pause"):
+            return {}
+        with self.lock:
+            run, epoch = str(run or ""), int(epoch or 0)
+            pending = self.commands.setdefault(slave, [])
+            for item in pending:
+                if (item.get("action") == action and str(item.get("run") or "") == run
+                        and int(item.get("epoch") or 0) == epoch):
+                    return dict(item)
+            self._command_seq += 1
+            command = {"id": self._command_seq, "action": action, "run": run,
+                       "epoch": epoch, "reason": str(reason or ""), "created": self.clock()}
+            pending.append(command)
+            if len(pending) > 64:
+                del pending[:-64]
+            return dict(command)
+
+    def _drain_commands(self, slave: str, run: str, epoch) -> list[dict]:
+        """只交付匹配当前 run/epoch 的命令；其他 run 的命令继续留给下一次。"""
+        slave, run = str(slave or ""), str(run or "")
+        if not run:
+            return []
+        try:
+            epoch = int(epoch or 0)
+        except (TypeError, ValueError):
+            epoch = 0
+        with self.lock:
+            pending = self.commands.get(slave) or []
+            now = self.clock()
+            selected, keep = [], []
+            for item in pending:
+                if now - float(item.get("created") or now) > 300.0:
+                    continue
+                if (str(item.get("run") or "") == run
+                        and int(item.get("epoch") or 0) in (0, epoch)):
+                    selected.append(dict(item))
+                else:
+                    keep.append(item)
+            if keep:
+                self.commands[slave] = keep
+            else:
+                self.commands.pop(slave, None)
+            return selected
+
     def pause(self, hard: bool = False) -> int:
         """暂停整个池子：不再发新活；hard 时把在跑的批放回队列。"""
         with self.lock:
@@ -249,6 +301,8 @@ class MasterHub:
                 now = self.clock()
                 for task in list(self.tasks.values()):
                     if task["state"] == p.RUNNING:
+                        self.queue_command(task.get("slave"), "pause", task["id"],
+                                           task.get("epoch"), "任务池已暂停")
                         self._return_to_queue(task, now, "任务池已暂停")
                         requeued += 1
             self.note("任务池已暂停" + ("（在跑的批已撤回队列）" if hard else ""), "warn")
@@ -272,6 +326,8 @@ class MasterHub:
                 now = self.clock()
                 for task in list(self.tasks.values()):
                     if str(task.get("job") or "") == target and task["state"] == p.RUNNING:
+                        self.queue_command(task.get("slave"), "pause", task["id"],
+                                           task.get("epoch"), "作品已暂停")
                         self._return_to_queue(task, now, "作品已暂停")
                         requeued += 1
             self.note(f"作品 {target} 的派活已暂停" + ("（在跑的批已撤回队列）" if hard else ""), "warn")
@@ -540,6 +596,9 @@ class MasterHub:
                     continue
                 if task["state"] not in (p.QUEUED, p.RUNNING):
                     continue
+                if task["state"] == p.RUNNING:
+                    self.queue_command(task.get("slave"), "cancel", task["id"],
+                                       task.get("epoch"), "作品已取消")
                 task["state"] = p.CANCELLED
                 task["run_state"] = p.ABANDONED
                 task["error"] = task.get("error") or "作品已取消"
@@ -563,6 +622,9 @@ class MasterHub:
             task = self.tasks.get(str(ident or ""))
             if task is None or task["state"] in (p.DONE, p.FAILED, p.CANCELLED):
                 return False
+            if task["state"] == p.RUNNING:
+                self.queue_command(task.get("slave"), "cancel", task["id"],
+                                   task.get("epoch"), "任务已取消")
             task["state"] = p.CANCELLED
             task["run_state"] = p.ABANDONED
             task["error"] = task.get("error") or "任务已取消"
@@ -951,7 +1013,8 @@ class MasterHub:
                     peer["state"] = p.BUSY
                     return {"run": self._run_view(task), "lease": self.lease_v3,
                             "limit": limit, "paused": bool(self.paused),
-                            "commands": [], "server_time": now, "protocol": p.PROTOCOL,
+                            "commands": self._drain_commands(slave, str(run), epoch),
+                            "server_time": now, "protocol": p.PROTOCOL,
                             "hint": ""}
                 # 这一批已经不是它的了（超时被回收/已 commit/被吊销）。不要
                 # 顺手把另一批塞回去：从机还拿着旧批在算，收到新 run 只会两边
@@ -959,7 +1022,8 @@ class MasterHub:
                 peer["state"] = p.IDLE
                 return {"run": None, "lost": True, "lease": self.lease_v3,
                         "limit": limit, "paused": bool(self.paused),
-                        "commands": [], "server_time": now,
+                        "commands": self._drain_commands(slave, str(run), epoch),
+                        "server_time": now,
                         "protocol": p.PROTOCOL, "hint": ""}
             task = self._take(slave, name, voices, now, self.lease_v3,
                               slot=slot, max_runs=peer["max_runs"])
@@ -1281,6 +1345,7 @@ class MasterHub:
         with self.lock:
             self.paused = False
             self.paused_jobs.clear()
+            self.commands.clear()
             for task in self.tasks.values():
                 if task["state"] == p.RUNNING:
                     task["state"] = p.QUEUED

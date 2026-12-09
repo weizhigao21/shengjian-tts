@@ -98,7 +98,7 @@ class InferenceBenchmark:
             m.require_idle_engine('速度测试')
             if self.gpu_busy or self.thread and self.thread.is_alive() or m.batch.setup.busy:
                 raise VoiceError('ENGINE_BUSY', '请先完成当前测试或环境安装', stage='速度测试')
-            if m.store.queued_job_count():
+            if m.store.queued_job_count(include_hidden=True):
                 raise VoiceError('ENGINE_BUSY', '请先完成或取消排队任务，再开始速度测试', stage='速度测试')
             if m.batch.reason:
                 raise VoiceError('BATCH_NOT_READY', m.batch.reason, stage='速度测试')

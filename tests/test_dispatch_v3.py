@@ -614,6 +614,44 @@ def test_dispatched_jobs_prefer_the_batch_backend(master, tmp_path):
     assert manager.kwargs.get("inference_mode") == "batch"
 
 
+def test_pause_hard_sends_a_command_to_the_running_slave(master):
+    state = master()
+    headers = enrolled(state)
+    plan_one(state)
+    first = call(state, "/dispatch/poll", {"slave": "slave-a", "protocol": 3}, headers=headers)[1]
+    run = first["run"]
+
+    state.hub.pause_job("job-1", hard=True)
+    answer = call(state, "/dispatch/poll", {
+        "slave": "slave-a", "protocol": 3, "run": run["id"], "epoch": run["epoch"],
+    }, headers=headers)[1]
+
+    assert answer["lost"] is True
+    assert [item["action"] for item in answer["commands"]] == ["pause"]
+    assert answer["commands"][0]["run"] == run["id"]
+    again = call(state, "/dispatch/poll", {
+        "slave": "slave-a", "protocol": 3, "run": run["id"], "epoch": run["epoch"],
+    }, headers=headers)[1]
+    assert again["commands"] == [], "同一条暂停命令只能交付一次"
+
+
+def test_cancel_sends_a_command_before_the_task_is_marked_cancelled(master):
+    state = master()
+    headers = enrolled(state)
+    plan_one(state)
+    first = call(state, "/dispatch/poll", {"slave": "slave-a", "protocol": 3}, headers=headers)[1]
+    run = first["run"]
+
+    state.hub.cancel_job("job-1")
+    answer = call(state, "/dispatch/poll", {
+        "slave": "slave-a", "protocol": 3, "run": run["id"], "epoch": run["epoch"],
+    }, headers=headers)[1]
+
+    assert answer["lost"] is True
+    assert [item["action"] for item in answer["commands"]] == ["cancel"]
+    assert answer["commands"][0]["reason"] == "作品已取消"
+
+
 def test_the_agent_reports_backend_and_seconds_on_commit(master, tmp_path):
     """端到端：从机算完的 backend 与秒/条要出现在主端的账本里。"""
     state = master()

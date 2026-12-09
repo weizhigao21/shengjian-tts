@@ -121,7 +121,7 @@ POST /inference/batches
 - `GET /inference/batches?limit=50&active_only=true`：列出最近的隐藏批量任务，只返回批次摘要，不展开 items。
 - `POST /inference/batches/{id}/pause`：默认撤回在跑的批并停到执行端；`?hard=false` 只停新条目，当前批跑完。
 - `POST /inference/batches/{id}/resume`：恢复派发；仍被任务池占着的片段不会回到本地重复计算。
-- `POST /inference/batches/{id}/cancel`：取消排队项并中止当前批，`Manager.cancel` 会 interrupt 批处理进程，GPU 不再继续算。
+- `POST /inference/batches/{id}/cancel`：取消排队项并中止当前批，`Manager.cancel` 会 interrupt 批处理进程，GPU 不再继续算。暂停/取消运行中的批次时，控制面会通过从机下一次 poll 的 `commands` 下发 `pause` / `cancel`，从机收到后立即停本地批，不依赖租约自然过期。
 - `POST /inference/batches/{id}/wait?timeout=30`：等终态或超时，返回 `timed_out`。
 - `DELETE /inference/batches/{id}`：删除这个隐藏批量任务及片段记录，音频缓存保留；运行中的批次会先取消。已删除或不存在返回 404。
 
@@ -135,6 +135,28 @@ POST /inference/control
 `action` 支持 `pause`、`resume`、`drain`、`abort`。`pause` 默认 hard，`hard=false` 让当前批跑完；`drain` 用 `{"action":"drain","enabled":true}` 停止接收新批次，已提交的继续跑，`enabled=false` 恢复；`abort` 取消所有排队/运行中的批量任务。`GET /inference/control` 返回 `paused`、`draining` 和 `active_batches`。
 
 这些任务带 `dispatch_hidden`，不会出现在“最近作品”或音频库；如果开启了 `dispatch.auto` 且连接开着，提交后会直接进入任务池，否则留在本机队列。同一音色/参数的相邻 batch 请求会在队列里跨 job 合成一次 GPU batch，每个请求仍保留自己的 `batch_id`、进度和暂停/取消控制。任务结束后音频仍按内容寻址写入缓存，重复文本可直接命中。
+
+最小调用示例（外部程序只需要这一段）：
+
+```python
+import requests
+
+base = "http://127.0.0.1:8765"
+batch = requests.post(f"{base}/inference/batches", json={
+    "voice_id": "default",
+    "request_id": "program-a-001",
+    "items": [{"id": "a", "text": "第一句"}, {"id": "b", "text": "第二句"}],
+}).json()
+
+# 硬暂停：撤回在跑的批，从机在下一次 poll 收到 pause 命令并停本地 GPU。
+requests.post(f"{base}/inference/batches/{batch['batch_id']}/pause")
+requests.post(f"{base}/inference/batches/{batch['batch_id']}/resume")
+
+done = requests.post(f"{base}/inference/batches/{batch['batch_id']}/wait",
+                     params={"timeout": 60}).json()
+for item in done["items"]:
+    print(item["id"], item["audio_url"])
+```
 
 ## 高级参数预设
 

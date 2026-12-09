@@ -109,6 +109,13 @@ def test_batch_api_global_control_pause_drain_and_abort(tmp_path):
         assert paused["paused"] is True
         assert client.get(f"/inference/batches/{batch_id}").json()["paused"] is True
 
+        # 暂停期间新提交的批次也必须按住，不能从快照外面插队跑。
+        held = client.post("/inference/batches", json={
+            "voice_id": "default", "items": [{"text": "暂停期间的新批次"}],
+        }).json()
+        assert held["paused"] is True and held["status"] == "queued"
+        assert all(item["queue_paused"] for item in manager.store.get(held["batch_id"])["segments"])
+
         client.post("/inference/control", json={"action": "drain"})
         rejected = client.post("/inference/batches", json={
             "voice_id": "default", "items": [{"text": "新批次"}],

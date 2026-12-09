@@ -42,6 +42,7 @@ class Manager(BatchExecution, InferenceTelemetry):
         self.wake = threading.Event()
         self.stopping = threading.Event()
         self.batches_draining = False
+        self.batches_paused = False
         self.current = None
         self.last_execution = None
         for folder in ("audio", "logs", "temporary"):
@@ -233,6 +234,15 @@ class Manager(BatchExecution, InferenceTelemetry):
         job = self.store.get(job_id)
         if job is None:
             return 0
+        if job.get("dispatch_hidden") and getattr(self, "batches_paused", False):
+            # 全局暂停期间新来的 batch 不能插队跑：先在本机队列按住，等
+            # /inference/control resume 再放开。只在 dispatch 入口拦一次，
+            # 避免 pause_batches 的快照和提交并发时漏掉新 job。
+            generations = [int(item.get("generation") or 1)
+                           for item in job.get("segments") or []]
+            with self.lock:
+                self.store.pause_generation(job_id, max(generations or [1]), True)
+            return 0
         try:
             return dispatch_submission(self, job, priority=priority)
         except Exception as exc:              # noqa: BLE001 - 分流是加法，不能拖垮提交
@@ -240,19 +250,27 @@ class Manager(BatchExecution, InferenceTelemetry):
             return 0
 
     def pause_batches(self, paused, hard=False):
-        """全局暂停/恢复对外批量推理；用户作品不在这个范围内。"""
+        """全局暂停/恢复对外批量推理；用户作品不在这个范围内。
+
+        不能调 `hub.pause()`：那会把用户作品也冻住/硬撤回。这里逐个 hidden
+        job 走作品级暂停，池子里只动这些临时任务。
+        """
         hub = getattr(getattr(self, "handoff", None), "hub", None)
+        hidden = set(self.store.hidden_job_ids())
+        self.batches_paused = bool(paused)
         if hub is not None:
-            if paused:
-                hub.pause(hard=hard)
-            else:
-                hub.resume()
+            for job_id in hidden:
+                if paused:
+                    hub.pause_job(job_id, hard=hard)
+                else:
+                    hub.resume_job(job_id)
         with self.lock:
             if paused and hard:
-                for job_id in self.store.hidden_job_ids():
+                for job_id in hidden:
                     self._interrupt_active(job_id)
             keep = {} if paused or hub is None else hub.dispatched_items()
-            still = set() if paused or hub is None else getattr(hub, "paused_jobs", set())
+            still = set() if paused or hub is None else {
+                job for job in getattr(hub, "paused_jobs", set()) if job in hidden}
             self.store.pause_hidden(paused, keep_paused=keep, keep_jobs=still)
             self.wake.set()
 
@@ -265,6 +283,21 @@ class Manager(BatchExecution, InferenceTelemetry):
 
     def set_batch_draining(self, draining):
         self.batches_draining = bool(draining)
+
+    def batch_pause_state(self, job_id):
+        """对外批量任务的暂停视图；HTTP 层不再自己拆 hub 状态。"""
+        job = self.store.get(job_id)
+        if job is None:
+            return {"dispatched": False, "paused": bool(self.batches_paused)}
+        hub = getattr(getattr(self, "handoff", None), "hub", None)
+        dispatched = bool(hub and hub.dispatched_items().get(job_id))
+        paused = bool(self.batches_paused) or (
+            hub is not None and job_id in getattr(hub, "paused_jobs", set()))
+        if not dispatched:
+            queued = [item for item in job.get("segments") or []
+                      if item.get("status") == "queued"]
+            paused = paused or (bool(queued) and all(item.get("queue_paused") for item in queued))
+        return {"dispatched": dispatched, "paused": paused}
 
     def cancel(self, job_id, generation=None):
         with self.lock:

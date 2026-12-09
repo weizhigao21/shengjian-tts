@@ -79,14 +79,8 @@ def _batch_view(m, batch_id: str, include_items=True) -> dict:
     if job is None:
         raise VoiceError('BATCH_NOT_FOUND', '批量任务不存在', stage='批量推理')
     segments = job.get('segments') or []
-    hub = getattr(getattr(m, 'handoff', None), 'hub', None)
-    dispatched = bool(hub and hub.dispatched_items().get(batch_id))
-    global_paused = bool(getattr(hub, 'paused', False)) if hub is not None else False
-    if dispatched:
-        paused = global_paused or batch_id in getattr(hub, 'paused_jobs', set())
-    else:
-        queued = [item for item in segments if item.get('status') == 'queued']
-        paused = global_paused or (bool(queued) and all(item.get('queue_paused') for item in queued))
+    pause = m.batch_pause_state(batch_id)
+    paused = bool(pause.get('paused'))
     items = []
     if include_items:
         for item in segments:
@@ -134,8 +128,7 @@ def _existing_batch(m, body, digest):
 @router.get('/inference/control')
 def batch_control_status(request: Request):
     m = manager(request)
-    hub = getattr(getattr(m, 'handoff', None), 'hub', None)
-    return {'paused': bool(getattr(hub, 'paused', False)) if hub is not None else False,
+    return {'paused': bool(getattr(m, 'batches_paused', False)),
             'draining': bool(getattr(m, 'batches_draining', False)),
             'active_batches': len(m.store.hidden_job_ids())}
 
@@ -157,8 +150,7 @@ def batch_control(body: dict, request: Request):
     else:
         raise VoiceError('BATCH_BAD_ACTION', 'action 只支持 pause / resume / drain / abort',
                          stage='批量控制')
-    hub = getattr(getattr(m, 'handoff', None), 'hub', None)
-    return {'paused': bool(getattr(hub, 'paused', False)) if hub is not None else False,
+    return {'paused': bool(getattr(m, 'batches_paused', False)),
             'draining': bool(getattr(m, 'batches_draining', False)),
             'active_batches': len(m.store.hidden_job_ids())}
 

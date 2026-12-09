@@ -223,10 +223,15 @@
        4. 返回 {run, lease, commands, server_time}
 ```
 
-- **容量从哪来**：`capacity = clamp(floor((free_vram_gb - 1.5) / per_item_gb), 1, peer.max_batch)`，
-  `per_item_gb` 由从机 setup 时的校准结果给出（1 条与 8 条各跑一次，记录峰值；初始值 1.25 GB）。
+- **控制权**：对外批量推理只调 `Manager`（提交、暂停、取消、全局控制）；队列与取消权的唯一入口是 `Manager` / `Store`。`MasterHub` 只做租约、认领和结果账本，不自行决定继续推理；暂停/取消通过上面的 `commands` 反向通知执行端。主从层因此退化为“领活—执行—回传”的执行器。
+- **容量从哪来**：`capacity = clamp(floor((free_vram_gb - 1.5) / per_item_gb), 1, peer.max_batch)`，  `per_item_gb` 由从机 setup 时的校准结果给出（1 条与 8 条各跑一次，记录峰值；初始值 1.25 GB）。
   每次 offer 用**当前**空闲显存重算——桌面程序随时会吃掉 2 GB，这是实测过的。
 - **为什么 Run 里必须是同一个音色**：批量后端 `group_key(item["voice"])` 只合并同组；混音色会退化成多次加载。
+- **当前命令通道**：`poll` 的 `commands` 已承载 `pause` / `cancel` 两种短命令。
+  主端在硬暂停/取消 RUNNING 任务时按 `(slave, run, epoch)` 排队；从机只收到
+  匹配自己当前 run 且 epoch 相同（或命令 epoch=0）的命令，命令交付一次即删。
+  从机 `Agent._run_task_v3` 收到后立即走 `Manager.cancel` 停本地 GPU，不依赖
+  下一轮租约或 `lost`。`sync_assets` / `upgrade` 等其余命令仍走既有旁路。
 - **长度配对只在 Run 内做**：全局按长度排序的收益经过实测只有 8%（字符数相关 r=0.83）到 19%（真实时长），
   不值得打乱调度顺序；而在一个 8 条的批里把长度拉齐，收益是直接的（减少 padding 帧）。
 - **执行**：从机把 run 的 N 条文本一次性 `manager.submit` 成**一个** job → `claim_batch` 才能拿到 8 条。

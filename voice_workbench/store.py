@@ -308,7 +308,8 @@ class Store:
         with self.lock, self.db:
             cursor = self.db.execute(
                 """UPDATE segments SET queue_paused=?
-                   WHERE job_id IN (SELECT id FROM jobs WHERE dispatch_hidden=1 AND deleted=0)""",
+                   WHERE job_id IN (SELECT id FROM jobs WHERE dispatch_hidden=1 AND deleted=0
+                                    AND status IN ('queued','running'))""",
                 (1 if paused else 0,))
             changed = bool(cursor.rowcount)
             if not paused:
@@ -317,7 +318,10 @@ class Store:
                     chunk = jobs[start:start + 900]
                     marks = ",".join("?" for _ in chunk)
                     self.db.execute(
-                        f"UPDATE segments SET queue_paused=1 WHERE job_id IN ({marks})",
+                        f"""UPDATE segments SET queue_paused=1
+                            WHERE job_id IN ({marks})
+                              AND job_id IN (SELECT id FROM jobs
+                                             WHERE dispatch_hidden=1 AND deleted=0)""",
                         chunk)
                 for job_id, idxs in (keep_paused or {}).items():
                     values = sorted({int(idx) for idx in (idxs or [])})
@@ -326,13 +330,19 @@ class Store:
                         marks = ",".join("?" for _ in chunk)
                         self.db.execute(
                             f"""UPDATE segments SET queue_paused=1
-                                WHERE job_id=? AND idx IN ({marks})""",
+                                WHERE job_id=? AND idx IN ({marks})
+                                  AND job_id IN (SELECT id FROM jobs
+                                                 WHERE dispatch_hidden=1 AND deleted=0)""",
                             [str(job_id), *chunk])
             return changed
 
-    def queued_job_count(self):
+    def queued_job_count(self, include_hidden=False):
+        """队列里还有多少 job。UI 默认不算隐藏批量任务，免得数字虚高。"""
+        sql = "SELECT COUNT(*) FROM jobs WHERE deleted=0 AND status IN ('queued','running')"
+        if not include_hidden:
+            sql += " AND dispatch_hidden=0"
         with self.lock:
-            return self.db.execute("SELECT COUNT(*) FROM jobs WHERE deleted=0 AND status IN ('queued','running')").fetchone()[0]
+            return self.db.execute(sql).fetchone()[0]
 
     def list(self, limit=100, include_workflow=False):
         with self.lock:
@@ -401,7 +411,8 @@ class Store:
                     WHERE s.status='queued' AND s.queue_paused=0 AND s.audio_deleted=0
                     AND s.generation=? AND j.dispatch_hidden=1 AND j.deleted=0
                     AND j.status IN ('queued','running')
-                    ORDER BY j.created,s.idx LIMIT 64""", (first["generation"],)).fetchall()
+                    ORDER BY COALESCE(j.last_dispatched,j.created),j.created,s.idx LIMIT 64""",
+                    (first["generation"],)).fetchall()
                 candidates = []
                 for row in rows:
                     item = dict(row)

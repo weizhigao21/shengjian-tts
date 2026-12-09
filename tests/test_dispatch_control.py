@@ -159,6 +159,91 @@ def test_hidden_batches_rotate_after_a_batch_is_served(tmp_path):
     assert job["id"] == small, "大请求服务过一批后应轮转到小请求"
 
 
+def test_batch_pause_does_not_freeze_user_works(tmp_path):
+    """对外批量暂停只动 hidden job；用户作品不能被顺手冻住。"""
+    store = Store(tmp_path)
+    user = store.create("作品", {"id": "voice-1"}, "fp-1", [{"text": "用户"}])
+    hidden = store.create("批量", {"id": "voice-1"}, "fp-1", [{"text": "批量"}],
+                          dispatch_hidden=True)
+    hub = MasterHub(tmp_path)
+    hub.plan("作品", "voice-1", None, ["用户"], job=user, chunk=1)
+    hub.plan("批量", "voice-1", None, ["批量"], job=hidden, chunk=1)
+    hub.poll("slave-a", "A", ["voice-1"])
+    hub.poll("slave-b", "B", ["voice-1"])
+
+    manager = object.__new__(Manager)
+    manager.store = store
+    manager.lock = threading.RLock()
+    manager.wake = threading.Event()
+    manager.active = {}
+    manager.handoff = SimpleNamespace(hub=hub)
+
+    manager.pause_batches(True, hard=True)
+
+    assert hub.paused is False, "全局批量暂停不能按任务池总闸"
+    assert all(item["queue_paused"] == 0 for item in store.get(user)["segments"])
+    assert all(item["queue_paused"] == 1 for item in store.get(hidden)["segments"])
+
+    manager.pause_batches(False)
+    assert all(item["queue_paused"] == 0 for item in store.get(hidden)["segments"])
+    assert all(item["queue_paused"] == 0 for item in store.get(user)["segments"]), \
+        "恢复隐藏批量时不能把池子里用户作品的段再按回去"
+
+
+def test_batch_view_reports_pause_for_a_local_single_item_batch(tmp_path):
+    """本机只有一条、正在跑、没有 queued 行时，也要显示 paused。"""
+    store = Store(tmp_path)
+    job = store.create("批量", {"id": "voice-1"}, "fp-1", [{"text": "一"}],
+                       dispatch_hidden=True)
+    manager = object.__new__(Manager)
+    manager.store = store
+    manager.batches_paused = False
+    manager.handoff = SimpleNamespace(hub=SimpleNamespace(
+        dispatched_items=lambda: {}, paused_jobs={job}))
+
+    assert manager.batch_pause_state(job) == {"dispatched": False, "paused": True}
+
+
+def test_agent_honors_a_pause_command_without_waiting_for_lost(tmp_path):
+    from voice_workbench.dispatch.agent import Agent
+
+    class Runtime:
+        def __init__(self):
+            self.cancelled = []
+            self.manager = SimpleNamespace(
+                root=tmp_path,
+                config=SimpleNamespace(dispatch_settings=lambda: {"max_runs_per_peer": 1}),
+            )
+
+        def submit(self, title, voice, overrides, texts):
+            return "job-1"
+
+        def progress(self, job_id):
+            return {"status": "running", "completed": 0, "segments": []}
+
+        def cancel(self, job_id):
+            self.cancelled.append(job_id)
+
+        def voices(self):
+            return []
+
+        def warm(self):
+            return False
+
+    runtime = Runtime()
+    agent = Agent(runtime)
+    agent.master = "127.0.0.1:9000"
+    agent._start = lambda run: None
+    run = {"id": "run-1", "epoch": 1, "title": "暂停测试", "voice": "v",
+           "overrides": None, "items": [{"id": "item-1", "text": "一"}]}
+    agent._poll = lambda **kwargs: {"run": run, "commands": [
+        {"action": "pause", "reason": "主电脑暂停了任务池"}]}
+
+    agent._run_task_v3(run)
+
+    assert runtime.cancelled == ["job-1"], "命令到了也要停本地 GPU，不能等 lost"
+
+
 def test_agent_stop_cancels_the_local_job_it_left_running(tmp_path):
     """从机窗口点停止：轮询线程退出还不够，已提交到本机 Manager 的 job 也要停。"""
     from voice_workbench.dispatch.agent import Agent

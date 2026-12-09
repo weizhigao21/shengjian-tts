@@ -688,6 +688,7 @@ class Agent:
         self._write_state(run, job, items)
         last = 0.0
         lost = False
+        stop_reason = ""
         while not self._stop.is_set():
             progress = self.runtime.progress(job) or {}
             with self.lock:
@@ -696,6 +697,16 @@ class Agent:
                 last = self.clock()
                 answer = self._poll(run=run_id, epoch=epoch, progress=self.done,
                                     phase=str(progress.get("phase") or ""))
+                stopped = next((item for item in (answer.get("commands") or [])
+                                if str(item.get("action") or "") in ("cancel", "pause")), None)
+                if stopped is not None:
+                    # 命令通道先于 lost 到达：主端已经暂停/取消了，但本地批
+                    # 还在 GPU 上。不能只等下一轮租约，直接停。
+                    lost = True
+                    stop_reason = str(stopped.get("reason") or
+                                      ("主电脑暂停了任务池" if stopped.get("action") == "pause"
+                                       else "主电脑取消了这一批"))
+                    break
                 fresh = answer.get("run") or {}
                 # 不只看「有没有 run」：主端可能顺手把下一批塞回来。旧批还在
                 # 算，拿新批只会两边都以为自己在干活。
@@ -711,7 +722,7 @@ class Agent:
             return
         if lost:
             self._cancel_local(job)
-            self._finish("主电脑已经收回了这一批，本地已停止生成")
+            self._finish(stop_reason or "主电脑已经收回了这一批，本地已停止生成")
             return
         segments = progress.get("segments") or []
         if len(segments) != len(items):

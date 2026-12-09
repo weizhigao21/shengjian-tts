@@ -1,5 +1,25 @@
 # 更新记录
 
+## 0.19.5 · 2026-12-09（批量推理控制面收口）
+
+**暂停/取消要停到 GPU；外部程序只需要一组 batch API。**
+
+- **命令通道**：`MasterHub` 的 poll 增加 `commands`，暂停/取消运行中的任务时
+  给对应从机排 `pause` / `cancel`；命令按 run + epoch 匹配、只交付一次，最多
+  64 条。从机 `Agent` 收到命令立即取消本地 job（`Manager.cancel` 会 interrupt
+  批处理进程），不再等“下一次 lost”才停。
+- **批量控制隔离**：`/inference/control` 的 pause/resume 改为逐个 hidden job
+  控制，不再拉 `hub.pause()` 总闸；用户作品不会被冻住、不会被硬撤回。恢复
+  隐藏批量时也不会把用户作品仍在派活池里的段重新按成暂停。
+- **状态与队列口径**：新增 `Manager.batches_paused`，`GET /inference/control`
+  与 batch 视图按它报暂停；`queued_job_count()` 默认排除 hidden job，桌面
+  队列数字不再被外部批量任务抬高（benchmark 仍按包含 hidden 判断空闲）。
+- **合批公平**：`claim_batch()` 的跨请求候选也按 `last_dispatched` 轮转，
+  大请求服务过一批后不会继续压住后面的小请求。
+- **回归**：新增暂停/取消命令、命令只交付一次、批量暂停不冻结用户作品、
+  批量恢复不重按用户段、从机收到命令立即停 GPU 等用例；全量
+  `pytest tests -q --no-header` 为 **1351 passed, 1 skipped, 2 warnings**。
+
 ## 0.19.4 · 2026-12-04（体验修复包）
 
 **启动与草稿安全、1080 对白布局、服务恢复入口与空态收口**。
