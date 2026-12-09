@@ -127,6 +127,27 @@ def test_batch_api_global_control_pause_drain_and_abort(tmp_path):
         assert wait_job(manager.store.get, batch_id, ("cancelled",))["status"] == "cancelled"
 
 
+def test_batch_api_delete_removes_hidden_job_but_not_user_work(tmp_path):
+    runner = ControlledRunner()
+    runner.block.set()
+    with TestClient(create_app(tmp_path / "data", runner)) as client:
+        created = client.post("/inference/batches", json={
+            "voice_id": "default", "items": [{"text": "一"}, {"text": "二"}],
+        }).json()
+        batch_id = created["batch_id"]
+        manager = client.app.state.manager
+        wait_job(manager.store.get, batch_id, ("running",))
+
+        deleted = client.delete(f"/inference/batches/{batch_id}")
+        assert deleted.status_code == 200
+        assert deleted.json()["deleted"] is True
+        assert client.get(f"/inference/batches/{batch_id}").status_code == 404
+        assert client.delete(f"/inference/batches/{batch_id}").status_code == 404
+
+        user_job = manager.store.create("用户作品", {"id": "default"}, "fp", [{"text": "保留"}])
+        assert client.delete(f"/inference/batches/{user_job}").status_code == 404
+
+
 def test_batch_api_rejects_blank_text(tmp_path):
     with TestClient(create_app(tmp_path / "data", ControlledRunner())) as client:
         response = client.post("/inference/batches", json={

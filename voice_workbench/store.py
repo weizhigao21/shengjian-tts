@@ -275,6 +275,21 @@ class Store:
         with self.lock:
             return [row[0] for row in self.db.execute(sql)]
 
+    def purge_hidden(self, job_id):
+        """彻底删掉一个对外批量 job 及其片段；音频缓存保留。
+
+        隐藏 job 不显示在作品列表，但长期运行仍会积累行。外部调用方拿到结果
+        后可以显式清理；缓存按内容寻址，后续重复文本仍能命中。
+        """
+        with self.lock, self.db:
+            row = self.db.execute("SELECT dispatch_hidden FROM jobs WHERE id=?",
+                                  (str(job_id),)).fetchone()
+            if row is None or not row[0]:
+                return False
+            self.db.execute("DELETE FROM segments WHERE job_id=?", (str(job_id),))
+            self.db.execute("DELETE FROM jobs WHERE id=? AND dispatch_hidden=1", (str(job_id),))
+            return True
+
     def pause_hidden(self, paused, keep_paused=None, keep_jobs=None):
         """全局暂停/恢复对外批量任务，不动用户作品。
 

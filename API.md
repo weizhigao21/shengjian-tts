@@ -45,6 +45,7 @@
 | `POST /inference/batches`、`GET /inference/batches/{id}` | 对外批量推理：提交一批文本、查询一个 batch_id 的状态与逐条音频 |
 | `POST /inference/batches/{id}/pause`、`POST /inference/batches/{id}/resume`、`POST /inference/batches/{id}/cancel` | 按请求暂停 / 恢复 / 取消批量推理，取消会真正停止当前推理 |
 | `POST /inference/batches/{id}/wait`、`GET /inference/batches/{id}/items/{index}/audio` | 等批次到终态（或超时）、直接下载某一条音频 |
+| `DELETE /inference/batches/{id}` | 删除已完成的隐藏批量任务记录；音频缓存保留 |
 | `GET /inference/control`、`POST /inference/control` | 全局批量控制：暂停 / 恢复 / 排空 / 中止，只作用于对外批量任务 |
 | `GET /audio/{filename}`、`GET /logs/{id}/{index}` | 普通生成音频、错误详情 |
 | `GET /generated-audio`、`POST /generated-audio/delete` | 查询与批量删除生成音频 |
@@ -120,6 +121,7 @@ POST /inference/batches
 - `POST /inference/batches/{id}/resume`：恢复派发；仍被任务池占着的片段不会回到本地重复计算。
 - `POST /inference/batches/{id}/cancel`：取消排队项并中止当前批，`Manager.cancel` 会 interrupt 批处理进程，GPU 不再继续算。
 - `POST /inference/batches/{id}/wait?timeout=30`：等终态或超时，返回 `timed_out`。
+- `DELETE /inference/batches/{id}`：删除这个隐藏批量任务及片段记录，音频缓存保留；运行中的批次会先取消。已删除或不存在返回 404。
 
 全局控制只影响 `/inference/batches` 建的隐藏任务，不会暂停用户作品：
 

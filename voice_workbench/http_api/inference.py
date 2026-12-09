@@ -202,6 +202,20 @@ def cancel_batch(batch_id: str, request: Request):
     return _batch_view(m, batch_id)
 
 
+@router.delete('/inference/batches/{batch_id}')
+def delete_batch(batch_id: str, request: Request):
+    """删掉一个已完成/已取消的对外批量 job；音频缓存保留。"""
+    m = manager(request)
+    job = m.store.get(batch_id)
+    if job is None or not job.get('dispatch_hidden'):
+        raise VoiceError('JOB_NOT_FOUND', '批量任务不存在', stage='批量推理')
+    if job.get('status') in ('queued', 'running'):
+        m.cancel(batch_id)
+    if not m.store.purge_hidden(batch_id):
+        raise VoiceError('JOB_NOT_FOUND', '批量任务不存在', stage='批量推理')
+    return {'deleted': True, 'batch_id': batch_id}
+
+
 def _pause_batch(batch_id: str, request: Request, paused: bool, hard: bool = False):
     m = manager(request)
     job = m.store.get(batch_id)
