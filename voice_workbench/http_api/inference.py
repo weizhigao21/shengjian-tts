@@ -1,4 +1,6 @@
 """Discover/configure optional batch backends and preview routing without queuing."""
+import hashlib
+import json
 import time
 from sqlite3 import IntegrityError
 
@@ -107,6 +109,23 @@ def _batch_view(m, batch_id: str) -> dict:
             'failed': int(job.get('failed') or 0), 'items': items}
 
 
+def _batch_digest(body: BatchCreateRequest):
+    payload = body.model_dump(exclude={'request_id'})
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                                     default=str).encode()).hexdigest()
+
+
+def _existing_batch(m, body, digest):
+    existing = m.store.find_by_request_id(body.request_id)
+    if existing is None:
+        return None
+    stored = str(existing.get('request_digest') or '')
+    if stored and stored != digest:
+        raise VoiceError('BATCH_REQUEST_CONFLICT',
+                         '同一个 request_id 对应了不同的请求内容', stage='批量推理')
+    return existing
+
+
 @router.get('/inference/control')
 def batch_control_status(request: Request):
     m = manager(request)
@@ -142,9 +161,10 @@ def batch_control(body: dict, request: Request):
 @router.post('/inference/batches', status_code=202)
 def create_batch(body: BatchCreateRequest, request: Request):
     m = manager(request)
+    digest = _batch_digest(body) if body.request_id else None
     # 重试幂等：同一个 request_id 直接拿回原来的 batch，不重复建任务。
     if body.request_id:
-        existing = m.store.find_by_request_id(body.request_id)
+        existing = _existing_batch(m, body, digest)
         if existing is not None:
             return _batch_view(m, existing['id'])
     if getattr(m, 'batches_draining', False):
@@ -157,10 +177,11 @@ def create_batch(body: BatchCreateRequest, request: Request):
         segments.append(segment)
     try:
         job_id = m.submit(body.title, body.voice_id, segments, overrides=body.overrides,
-                          inference_mode='batch', dispatch_hidden=True, request_id=body.request_id)
+                          inference_mode='batch', dispatch_hidden=True, request_id=body.request_id,
+                          request_digest=digest)
     except IntegrityError:
         # 两个并发请求同时到达时，唯一索引只会让一个写入；另一个回到已有批次。
-        existing = m.store.find_by_request_id(body.request_id)
+        existing = _existing_batch(m, body, digest)
         if existing is None:
             raise
         return _batch_view(m, existing['id'])

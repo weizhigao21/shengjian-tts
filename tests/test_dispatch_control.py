@@ -141,6 +141,23 @@ def test_hidden_batch_claims_across_requests(tmp_path):
     assert all(row["status"] == "running" for row in store.get(second_job)["segments"])
 
 
+def test_hidden_batches_rotate_after_a_batch_is_served(tmp_path):
+    """大请求先到，也不能把后面的小请求一直饿着。"""
+    store = Store(tmp_path)
+    voice = {"id": "voice-1", "language": "zh"}
+    big = store.create("大批量", voice, "fp-1", [{"text": f"大{i}"} for i in range(8)],
+                       dispatch_hidden=True)
+    small = store.create("小批量", voice, "fp-1", [{"text": "小"}], dispatch_hidden=True)
+    store.db.execute("UPDATE jobs SET created=created-10 WHERE id=?", (big,))
+
+    job, first = store.next()
+    assert job["id"] == big
+    store.claim_batch(job, first, lambda item: True, limit=8, max_chars=10000, minimum=2)
+
+    job, first = store.next()
+    assert job["id"] == small, "大请求服务过一批后应轮转到小请求"
+
+
 def test_agent_stop_cancels_the_local_job_it_left_running(tmp_path):
     """从机窗口点停止：轮询线程退出还不够，已提交到本机 Manager 的 job 也要停。"""
     from voice_workbench.dispatch.agent import Agent

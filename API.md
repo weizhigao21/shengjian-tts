@@ -113,7 +113,7 @@ POST /inference/batches
 }
 ```
 
-返回 202，body 包含 `batch_id`、`status`、`paused`、`total`、`completed`、`failed` 和 `items`。`items[].id` 优先取请求里的 `id`，缺省用段序号；`audio_url` 在完成后可直接 `GET`，或用 `GET /inference/batches/{id}/items/{index}/audio` 下载。`request_id` 是可选的幂等键：同一个键重试会返回原来的 `batch_id`，不会重复建任务或重复烧 GPU；不同键才会新建。
+返回 202，body 包含 `batch_id`、`status`、`paused`、`total`、`completed`、`failed` 和 `items`。`items[].id` 优先取请求里的 `id`，缺省用段序号；`audio_url` 在完成后可直接 `GET`，或用 `GET /inference/batches/{id}/items/{index}/audio` 下载。`request_id` 是可选的幂等键：同一个键重试会返回原来的 `batch_id`，不会重复建任务或重复烧 GPU；同一个键配不同的文本/参数会返回 `400 BATCH_REQUEST_CONFLICT`，避免重试拿错批次。
 
 - `GET /inference/batches/{id}`：当前状态与逐条进度。
 - `POST /inference/batches/{id}/pause`：默认撤回在跑的批并停到执行端；`?hard=false` 只停新条目，当前批跑完。

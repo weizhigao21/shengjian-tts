@@ -84,6 +84,11 @@ def test_batch_api_request_id_is_idempotent(tmp_path):
         other = client.post("/inference/batches", json={**payload, "request_id": "program-a-batch-002"})
         assert other.json()["batch_id"] != first.json()["batch_id"]
 
+        conflict = client.post("/inference/batches", json={
+            **payload, "items": [{"id": "line-a", "text": "换了一段"}]})
+        assert conflict.status_code == 400
+        assert conflict.json()["error"]["code"] == "BATCH_REQUEST_CONFLICT"
+
         bad = client.post("/inference/batches", json={**payload, "request_id": "含 空格"})
         assert bad.status_code == 422
 

@@ -84,7 +84,7 @@ class Store:
           CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, path TEXT, checksum TEXT);
         """)
         for table, fields in {
-            "jobs": {"deleted": "INTEGER NOT NULL DEFAULT 0", "script": "TEXT", "script_mentions": "TEXT", "editor_state": "TEXT", "auto_named": "INTEGER NOT NULL DEFAULT 0", "workflow_key": "TEXT", "workflow_closed": "INTEGER NOT NULL DEFAULT 0", "record_only": "INTEGER NOT NULL DEFAULT 0", "dispatch_hidden": "INTEGER NOT NULL DEFAULT 0", "request_id": "TEXT"},
+            "jobs": {"deleted": "INTEGER NOT NULL DEFAULT 0", "script": "TEXT", "script_mentions": "TEXT", "editor_state": "TEXT", "auto_named": "INTEGER NOT NULL DEFAULT 0", "workflow_key": "TEXT", "workflow_closed": "INTEGER NOT NULL DEFAULT 0", "record_only": "INTEGER NOT NULL DEFAULT 0", "dispatch_hidden": "INTEGER NOT NULL DEFAULT 0", "request_id": "TEXT", "request_digest": "TEXT", "last_dispatched": "REAL"},
             "segments": {"voice": "TEXT", "fingerprint": "TEXT", "batch_title": "TEXT",
                          "created": "REAL", "generation": "INTEGER NOT NULL DEFAULT 1",
                          "provenance": "TEXT", "source_id": "TEXT", "source_revision": "TEXT", "force_generate": "INTEGER NOT NULL DEFAULT 0",
@@ -129,7 +129,7 @@ class Store:
 
     def create(self, title, voice, fingerprint, segments, script=None, provenance=None, workflow_key=None,
                record_only=False, delivery_ack=False, script_mentions=None, editor_state=None,
-               dispatch_hidden=False, request_id=None):
+               dispatch_hidden=False, request_id=None, request_digest=None):
         """`dispatch_hidden`：派活/本机工人/自测的临时计算任务。
 
         它们是工作记录不是作品——列表一律不显示（派一批 100 段会把从机的
@@ -144,11 +144,11 @@ class Store:
         automatic = int(title.strip() in UNNAMED)
         title = work_title(title, script, now, segments)
         with self.lock, self.db:
-            self.db.execute("INSERT INTO jobs(id,title,voice,fingerprint,status,created,updated,script,script_mentions,editor_state,auto_named,workflow_key,record_only,dispatch_hidden,request_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            self.db.execute("INSERT INTO jobs(id,title,voice,fingerprint,status,created,updated,script,script_mentions,editor_state,auto_named,workflow_key,record_only,dispatch_hidden,request_id,request_digest) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (job_id, title, json.dumps(voice, ensure_ascii=False), fingerprint, "draft", now, now, script,
                              json.dumps(script_mentions or [], ensure_ascii=False), json.dumps(editor_state, ensure_ascii=False),
                              automatic, workflow_key, int(record_only or bool(workflow_key)), int(dispatch_hidden),
-                             request_id or None))
+                             request_id or None, request_digest or None))
             if segments:
                 self.append(job_id, title, voice, fingerprint, segments, script, provenance,
                             workflow=bool(workflow_key) or record_only, delivery_ack=delivery_ack, script_mentions=script_mentions,
@@ -338,7 +338,8 @@ class Store:
             row = self.db.execute("""SELECT s.job_id,s.idx FROM segments s JOIN jobs j ON j.id=s.job_id
                 WHERE s.status='queued' AND s.queue_paused=0 AND j.deleted=0 AND j.status IN ('queued','running')
                 AND (? IS NULL OR s.job_id=?)
-                ORDER BY j.created, s.idx LIMIT 1""", (job_id, job_id)).fetchone()
+                ORDER BY CASE WHEN j.dispatch_hidden=1 THEN COALESCE(j.last_dispatched,j.created)
+                              ELSE j.created END, s.idx LIMIT 1""", (job_id, job_id)).fetchone()
             if row is None:
                 return None
             job = dict(self.db.execute("SELECT * FROM jobs WHERE id=?", (row[0],)).fetchone())
@@ -348,8 +349,13 @@ class Store:
             item["fingerprint"] = item["fingerprint"] or job["fingerprint"]
             if admitted and not admitted(job, item):
                 return None
+            now = time.time()
             self.db.execute("UPDATE segments SET status='running',attempts=attempts+1,error=NULL,generation_seconds=NULL,inference=NULL WHERE job_id=? AND idx=?", tuple(row))
-            self.db.execute("UPDATE jobs SET status='running',updated=? WHERE id=?", (time.time(), row[0]))
+            self.db.execute("UPDATE jobs SET status='running',updated=? WHERE id=?", (now, row[0]))
+            if job.get("dispatch_hidden"):
+                # 对外批量请求按「最近一次被服务」轮转，避免一个 1000 条的
+                # 请求把后面几个小请求饿死。
+                self.db.execute("UPDATE jobs SET last_dispatched=? WHERE id=?", (now, row[0]))
             job["status"] = item["status"] = "running"
             item["attempts"] += 1
             item["error"] = None
@@ -420,6 +426,10 @@ class Store:
                     generation_seconds=NULL,inference=NULL WHERE job_id=? AND idx=? AND status='queued'""",
                     (item.get("job_id") or job["id"], item["idx"]))
                 item.update(status="running", attempts=item["attempts"]+1, error=None)
+            now = time.time()
+            for job_id in {item.get("job_id") or job["id"] for item in selected}:
+                self.db.execute("UPDATE jobs SET last_dispatched=? WHERE id=? AND dispatch_hidden=1",
+                                (now, job_id))
             return selected
 
     def finish(self, job_id, index, *, audio="", error=None, cached=False, duration=None, generation_seconds=None, inference=None):
