@@ -127,6 +127,25 @@ def test_batch_api_global_control_pause_drain_and_abort(tmp_path):
         assert wait_job(manager.store.get, batch_id, ("cancelled",))["status"] == "cancelled"
 
 
+def test_batch_api_lists_hidden_batches(tmp_path):
+    runner = ControlledRunner()
+    runner.block.set()
+    with TestClient(create_app(tmp_path / "data", runner)) as client:
+        a = client.post("/inference/batches", json={
+            "voice_id": "default", "request_id": "list-a",
+            "items": [{"text": "一"}, {"text": "二"}],
+        }).json()["batch_id"]
+        b = client.post("/inference/batches", json={
+            "voice_id": "default", "request_id": "list-b",
+            "items": [{"text": "三"}],
+        }).json()["batch_id"]
+        listed = client.get("/inference/batches").json()["batches"]
+        assert {row["batch_id"] for row in listed} == {a, b}
+        assert all("items" not in row for row in listed)
+        assert client.get("/inference/batches?limit=1").json()["batches"]
+        assert client.get("/inference/batches?active_only=true").json()["batches"]
+
+
 def test_batch_api_delete_removes_hidden_job_but_not_user_work(tmp_path):
     runner = ControlledRunner()
     runner.block.set()

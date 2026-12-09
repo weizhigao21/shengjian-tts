@@ -275,6 +275,14 @@ class Store:
         with self.lock:
             return [row[0] for row in self.db.execute(sql)]
 
+    def hidden_batches(self, limit=50, active_only=False):
+        sql = "SELECT id FROM jobs WHERE dispatch_hidden=1 AND deleted=0"
+        if active_only:
+            sql += " AND status IN ('queued','running')"
+        sql += " ORDER BY created DESC LIMIT ?"
+        with self.lock:
+            return [row[0] for row in self.db.execute(sql, (max(1, min(200, int(limit))),))]
+
     def purge_hidden(self, job_id):
         """彻底删掉一个对外批量 job 及其片段；音频缓存保留。
 

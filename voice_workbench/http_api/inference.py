@@ -74,7 +74,7 @@ def plan(body: PlanRequest, request: Request):
 # 其他程序只需要这一组接口：提交一批文本，拿 batch_id，查状态/取音频/取消。
 # 不要求调用方理解「作品 / generation / 任务池」；这些是内部实现。
 
-def _batch_view(m, batch_id: str) -> dict:
+def _batch_view(m, batch_id: str, include_items=True) -> dict:
     job = m.store.get(batch_id)
     if job is None:
         raise VoiceError('BATCH_NOT_FOUND', '批量任务不存在', stage='批量推理')
@@ -88,25 +88,30 @@ def _batch_view(m, batch_id: str) -> dict:
         queued = [item for item in segments if item.get('status') == 'queued']
         paused = global_paused or (bool(queued) and all(item.get('queue_paused') for item in queued))
     items = []
-    for item in segments:
-        audio = item.get('audio')
-        if audio:
-            prefix = '/workflow/audio' if item.get('audio_storage') == 'temporary' else '/audio'
-            audio_url = f'{prefix}/{audio}'
-        else:
-            audio_url = None
-        items.append({'id': str(item.get('source_id') or item['idx']),
-                      'index': int(item['idx']), 'state': item['status'],
-                      'audio_url': audio_url, 'error': item.get('error'),
-                      'inference': item.get('inference'),
-                      'seconds': item.get('generation_seconds')})
+    if include_items:
+        for item in segments:
+            audio = item.get('audio')
+            if audio:
+                prefix = '/workflow/audio' if item.get('audio_storage') == 'temporary' else '/audio'
+                audio_url = f'{prefix}/{audio}'
+            else:
+                audio_url = None
+            items.append({'id': str(item.get('source_id') or item['idx']),
+                          'index': int(item['idx']), 'state': item['status'],
+                          'audio_url': audio_url, 'error': item.get('error'),
+                          'inference': item.get('inference'),
+                          'seconds': item.get('generation_seconds')})
     status = str(job.get('status') or 'queued')
     if status == 'draft':
         status = 'queued'
-    return {'batch_id': batch_id, 'status': status, 'paused': paused,
-            'total': int(job.get('total') or len(segments)),
-            'completed': int(job.get('completed') or 0),
-            'failed': int(job.get('failed') or 0), 'items': items}
+    result = {'batch_id': batch_id, 'title': job.get('title') or '',
+              'created': job.get('created'), 'status': status, 'paused': paused,
+              'total': int(job.get('total') or len(segments)),
+              'completed': int(job.get('completed') or 0),
+              'failed': int(job.get('failed') or 0)}
+    if include_items:
+        result['items'] = items
+    return result
 
 
 def _batch_digest(body: BatchCreateRequest):
@@ -187,6 +192,13 @@ def create_batch(body: BatchCreateRequest, request: Request):
         return _batch_view(m, existing['id'])
     m.dispatch_job(job_id, priority=body.priority)
     return _batch_view(m, job_id)
+
+
+@router.get('/inference/batches')
+def list_batches(request: Request, limit: int = 50, active_only: bool = False):
+    m = manager(request)
+    return {'batches': [_batch_view(m, batch_id, include_items=False)
+                        for batch_id in m.store.hidden_batches(limit=limit, active_only=active_only)]}
 
 
 @router.get('/inference/batches/{batch_id}')

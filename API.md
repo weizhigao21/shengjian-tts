@@ -42,7 +42,8 @@
 | `POST /jobs/{id}/generations/{generation}/cancel` | 取消指定批次 |
 | `GET /jobs/{id}/generations/{generation}/progress` | 批次总数、完成数与已结束片段的轻量进度，不返回声音配置快照 |
 | `POST /jobs/{id}/generations/{generation}/pause`、`POST /jobs/{id}/generations/{generation}/resume` | 暂停 / 恢复指定批次；暂停默认撤回任务池里在跑的批并停到执行端，`pause?hard=false` 可让当前批跑完；已派发到任务池的段同步暂停 |
-| `POST /inference/batches`、`GET /inference/batches/{id}` | 对外批量推理：提交一批文本、查询一个 batch_id 的状态与逐条音频 |
+| `GET /inference/batches`、`POST /inference/batches` | 对外批量推理：列出最近批次、提交一批文本 |
+| `GET /inference/batches/{id}` | 查询一个 batch_id 的状态、逐条进度与音频 |
 | `POST /inference/batches/{id}/pause`、`POST /inference/batches/{id}/resume`、`POST /inference/batches/{id}/cancel` | 按请求暂停 / 恢复 / 取消批量推理，取消会真正停止当前推理 |
 | `POST /inference/batches/{id}/wait`、`GET /inference/batches/{id}/items/{index}/audio` | 等批次到终态（或超时）、直接下载某一条音频 |
 | `DELETE /inference/batches/{id}` | 删除已完成的隐藏批量任务记录；音频缓存保留 |
@@ -117,6 +118,7 @@ POST /inference/batches
 返回 202，body 包含 `batch_id`、`status`、`paused`、`total`、`completed`、`failed` 和 `items`。`items[].id` 优先取请求里的 `id`，缺省用段序号；`audio_url` 在完成后可直接 `GET`，或用 `GET /inference/batches/{id}/items/{index}/audio` 下载。`request_id` 是可选的幂等键：同一个键重试会返回原来的 `batch_id`，不会重复建任务或重复烧 GPU；同一个键配不同的文本/参数会返回 `400 BATCH_REQUEST_CONFLICT`，避免重试拿错批次。
 
 - `GET /inference/batches/{id}`：当前状态与逐条进度。
+- `GET /inference/batches?limit=50&active_only=true`：列出最近的隐藏批量任务，只返回批次摘要，不展开 items。
 - `POST /inference/batches/{id}/pause`：默认撤回在跑的批并停到执行端；`?hard=false` 只停新条目，当前批跑完。
 - `POST /inference/batches/{id}/resume`：恢复派发；仍被任务池占着的片段不会回到本地重复计算。
 - `POST /inference/batches/{id}/cancel`：取消排队项并中止当前批，`Manager.cancel` 会 interrupt 批处理进程，GPU 不再继续算。
