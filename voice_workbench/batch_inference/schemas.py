@@ -47,6 +47,8 @@ class BatchCreateRequest(BaseModel):
     items: list[BatchItemInput] = Field(min_length=1, max_length=10000)
     overrides: dict | None = None
     priority: int = 0
+    # 调用方重试时的幂等键；同一个键只建一个 batch，拿回同一个 batch_id。
+    request_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_.-]{1,128}$")
 
 
 class SetupRequest(BaseModel):

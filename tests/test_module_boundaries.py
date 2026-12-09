@@ -60,7 +60,7 @@ def test_modular_routes_preserve_the_previous_external_http_contract(tmp_path):
                  '/settings/dispatch'):
         actual['paths'].pop(path)
     for path in list(actual['paths']):
-        if path.startswith('/inference/batches'):
+        if path.startswith('/inference/batches') or path.startswith('/inference/control'):
             actual['paths'].pop(path)
     for name in ('BatchSettings', 'PlanRequest', 'SetupRequest', 'BenchmarkRequest',
                  'BatchCreateRequest', 'BatchItemInput'):

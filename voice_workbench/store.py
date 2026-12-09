@@ -84,7 +84,7 @@ class Store:
           CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, path TEXT, checksum TEXT);
         """)
         for table, fields in {
-            "jobs": {"deleted": "INTEGER NOT NULL DEFAULT 0", "script": "TEXT", "script_mentions": "TEXT", "editor_state": "TEXT", "auto_named": "INTEGER NOT NULL DEFAULT 0", "workflow_key": "TEXT", "workflow_closed": "INTEGER NOT NULL DEFAULT 0", "record_only": "INTEGER NOT NULL DEFAULT 0", "dispatch_hidden": "INTEGER NOT NULL DEFAULT 0"},
+            "jobs": {"deleted": "INTEGER NOT NULL DEFAULT 0", "script": "TEXT", "script_mentions": "TEXT", "editor_state": "TEXT", "auto_named": "INTEGER NOT NULL DEFAULT 0", "workflow_key": "TEXT", "workflow_closed": "INTEGER NOT NULL DEFAULT 0", "record_only": "INTEGER NOT NULL DEFAULT 0", "dispatch_hidden": "INTEGER NOT NULL DEFAULT 0", "request_id": "TEXT"},
             "segments": {"voice": "TEXT", "fingerprint": "TEXT", "batch_title": "TEXT",
                          "created": "REAL", "generation": "INTEGER NOT NULL DEFAULT 1",
                          "provenance": "TEXT", "source_id": "TEXT", "source_revision": "TEXT", "force_generate": "INTEGER NOT NULL DEFAULT 0",
@@ -119,6 +119,7 @@ class Store:
             CREATE INDEX IF NOT EXISTS queued_segments ON segments(status,job_id,idx);
             CREATE INDEX IF NOT EXISTS generation_segments ON segments(job_id,generation);
             CREATE INDEX IF NOT EXISTS workflow_audio_expiry ON segments(audio_expires);
+            CREATE UNIQUE INDEX IF NOT EXISTS jobs_request_id ON jobs(request_id) WHERE request_id IS NOT NULL;
         """)
 
     def recover(self):
@@ -128,22 +129,26 @@ class Store:
 
     def create(self, title, voice, fingerprint, segments, script=None, provenance=None, workflow_key=None,
                record_only=False, delivery_ack=False, script_mentions=None, editor_state=None,
-               dispatch_hidden=False):
+               dispatch_hidden=False, request_id=None):
         """`dispatch_hidden`：派活/本机工人/自测的临时计算任务。
 
         它们是工作记录不是作品——列表一律不显示（派一批 100 段会把从机的
         「最近作品」刷满一屏），但生成、缓存、回填全部照旧。音频照旧进缓存：
         内容寻址，同一段文字重派时直接命中，不必重算。
+
+        `request_id` 是外部调用方的幂等键：同一个键只建一个 batch，重试拿回
+        原来的 job 句柄，不会因为网络超时重复烧 GPU。空值不参与唯一索引。
         """
         job_id = uuid.uuid4().hex
         now = time.time()
         automatic = int(title.strip() in UNNAMED)
         title = work_title(title, script, now, segments)
         with self.lock, self.db:
-            self.db.execute("INSERT INTO jobs(id,title,voice,fingerprint,status,created,updated,script,script_mentions,editor_state,auto_named,workflow_key,record_only,dispatch_hidden) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            self.db.execute("INSERT INTO jobs(id,title,voice,fingerprint,status,created,updated,script,script_mentions,editor_state,auto_named,workflow_key,record_only,dispatch_hidden,request_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (job_id, title, json.dumps(voice, ensure_ascii=False), fingerprint, "draft", now, now, script,
                              json.dumps(script_mentions or [], ensure_ascii=False), json.dumps(editor_state, ensure_ascii=False),
-                             automatic, workflow_key, int(record_only or bool(workflow_key)), int(dispatch_hidden)))
+                             automatic, workflow_key, int(record_only or bool(workflow_key)), int(dispatch_hidden),
+                             request_id or None))
             if segments:
                 self.append(job_id, title, voice, fingerprint, segments, script, provenance,
                             workflow=bool(workflow_key) or record_only, delivery_ack=delivery_ack, script_mentions=script_mentions,
@@ -251,6 +256,56 @@ class Store:
                 states = {s["status"] for s in items}
                 job["status"] = next(s for s in ("running", "queued", "failed", "cancelled", "done") if s in states)
             return job
+
+    def find_by_request_id(self, request_id):
+        """按外部幂等键找回已提交的批次；没提交过返回 None。"""
+        key = str(request_id or "").strip()
+        if not key:
+            return None
+        with self.lock:
+            row = self.db.execute("SELECT id FROM jobs WHERE request_id=? AND deleted=0",
+                                  (key,)).fetchone()
+        return self.get(row["id"]) if row else None
+
+    def hidden_job_ids(self, active_only=True):
+        """对外批量推理建的隐藏执行 job。"""
+        sql = "SELECT id FROM jobs WHERE dispatch_hidden=1 AND deleted=0"
+        if active_only:
+            sql += " AND status IN ('queued','running')"
+        with self.lock:
+            return [row[0] for row in self.db.execute(sql)]
+
+    def pause_hidden(self, paused, keep_paused=None, keep_jobs=None):
+        """全局暂停/恢复对外批量任务，不动用户作品。
+
+        `keep_paused` 是 `{job: [idx]}`：恢复时这些条目还在派活池里，本机
+        继续按住它们，避免恢复瞬间本地和远端各算一遍。`keep_jobs` 是仍然
+        被单独暂停的作品，全局恢复不能把它们一起放开。
+        """
+        with self.lock, self.db:
+            cursor = self.db.execute(
+                """UPDATE segments SET queue_paused=?
+                   WHERE job_id IN (SELECT id FROM jobs WHERE dispatch_hidden=1 AND deleted=0)""",
+                (1 if paused else 0,))
+            changed = bool(cursor.rowcount)
+            if not paused:
+                jobs = sorted({str(job) for job in (keep_jobs or []) if job})
+                for start in range(0, len(jobs), 900):
+                    chunk = jobs[start:start + 900]
+                    marks = ",".join("?" for _ in chunk)
+                    self.db.execute(
+                        f"UPDATE segments SET queue_paused=1 WHERE job_id IN ({marks})",
+                        chunk)
+                for job_id, idxs in (keep_paused or {}).items():
+                    values = sorted({int(idx) for idx in (idxs or [])})
+                    for start in range(0, len(values), 900):
+                        chunk = values[start:start + 900]
+                        marks = ",".join("?" for _ in chunk)
+                        self.db.execute(
+                            f"""UPDATE segments SET queue_paused=1
+                                WHERE job_id=? AND idx IN ({marks})""",
+                            [str(job_id), *chunk])
+            return changed
 
     def queued_job_count(self):
         with self.lock:

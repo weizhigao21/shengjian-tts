@@ -45,6 +45,7 @@
 | `POST /inference/batches`、`GET /inference/batches/{id}` | 对外批量推理：提交一批文本、查询一个 batch_id 的状态与逐条音频 |
 | `POST /inference/batches/{id}/pause`、`POST /inference/batches/{id}/resume`、`POST /inference/batches/{id}/cancel` | 按请求暂停 / 恢复 / 取消批量推理，取消会真正停止当前推理 |
 | `POST /inference/batches/{id}/wait`、`GET /inference/batches/{id}/items/{index}/audio` | 等批次到终态（或超时）、直接下载某一条音频 |
+| `GET /inference/control`、`POST /inference/control` | 全局批量控制：暂停 / 恢复 / 排空 / 中止，只作用于对外批量任务 |
 | `GET /audio/{filename}`、`GET /logs/{id}/{index}` | 普通生成音频、错误详情 |
 | `GET /generated-audio`、`POST /generated-audio/delete` | 查询与批量删除生成音频 |
 | `GET /audio-editor/options`、`POST /audio-editor/models` | 编辑可用模型 / 参考声音与本地 Vevo2 GGUF 导入 |
@@ -102,6 +103,7 @@ POST /inference/batches
 {
   "voice_id": "default",
   "title": "批量推理",
+  "request_id": "program-a-batch-001",
   "items": [
     {"id": "line-1", "text": "第一句"},
     {"id": "line-2", "text": "第二句"}
@@ -111,13 +113,22 @@ POST /inference/batches
 }
 ```
 
-返回 202，body 包含 `batch_id`、`status`、`paused`、`total`、`completed`、`failed` 和 `items`。`items[].id` 优先取请求里的 `id`，缺省用段序号；`audio_url` 在完成后可直接 `GET`，或用 `GET /inference/batches/{id}/items/{index}/audio` 下载。
+返回 202，body 包含 `batch_id`、`status`、`paused`、`total`、`completed`、`failed` 和 `items`。`items[].id` 优先取请求里的 `id`，缺省用段序号；`audio_url` 在完成后可直接 `GET`，或用 `GET /inference/batches/{id}/items/{index}/audio` 下载。`request_id` 是可选的幂等键：同一个键重试会返回原来的 `batch_id`，不会重复建任务或重复烧 GPU；不同键才会新建。
 
 - `GET /inference/batches/{id}`：当前状态与逐条进度。
 - `POST /inference/batches/{id}/pause`：默认撤回在跑的批并停到执行端；`?hard=false` 只停新条目，当前批跑完。
 - `POST /inference/batches/{id}/resume`：恢复派发；仍被任务池占着的片段不会回到本地重复计算。
 - `POST /inference/batches/{id}/cancel`：取消排队项并中止当前批，`Manager.cancel` 会 interrupt 批处理进程，GPU 不再继续算。
 - `POST /inference/batches/{id}/wait?timeout=30`：等终态或超时，返回 `timed_out`。
+
+全局控制只影响 `/inference/batches` 建的隐藏任务，不会暂停用户作品：
+
+```json
+POST /inference/control
+{"action": "pause", "hard": true}
+```
+
+`action` 支持 `pause`、`resume`、`drain`、`abort`。`pause` 默认 hard，`hard=false` 让当前批跑完；`drain` 用 `{"action":"drain","enabled":true}` 停止接收新批次，已提交的继续跑，`enabled=false` 恢复；`abort` 取消所有排队/运行中的批量任务。`GET /inference/control` 返回 `paused`、`draining` 和 `active_batches`。
 
 这些任务带 `dispatch_hidden`，不会出现在“最近作品”或音频库；如果开启了 `dispatch.auto` 且连接开着，提交后会直接进入任务池，否则留在本机队列。任务结束后音频仍按内容寻址写入缓存，重复文本可直接命中。
 

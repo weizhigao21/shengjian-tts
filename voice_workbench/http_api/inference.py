@@ -1,5 +1,6 @@
 """Discover/configure optional batch backends and preview routing without queuing."""
 import time
+from sqlite3 import IntegrityError
 
 from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse
@@ -78,11 +79,12 @@ def _batch_view(m, batch_id: str) -> dict:
     segments = job.get('segments') or []
     hub = getattr(getattr(m, 'handoff', None), 'hub', None)
     dispatched = bool(hub and hub.dispatched_items().get(batch_id))
+    global_paused = bool(getattr(hub, 'paused', False)) if hub is not None else False
     if dispatched:
-        paused = batch_id in getattr(hub, 'paused_jobs', set())
+        paused = global_paused or batch_id in getattr(hub, 'paused_jobs', set())
     else:
         queued = [item for item in segments if item.get('status') == 'queued']
-        paused = bool(queued) and all(item.get('queue_paused') for item in queued)
+        paused = global_paused or (bool(queued) and all(item.get('queue_paused') for item in queued))
     items = []
     for item in segments:
         audio = item.get('audio')
@@ -105,17 +107,63 @@ def _batch_view(m, batch_id: str) -> dict:
             'failed': int(job.get('failed') or 0), 'items': items}
 
 
+@router.get('/inference/control')
+def batch_control_status(request: Request):
+    m = manager(request)
+    hub = getattr(getattr(m, 'handoff', None), 'hub', None)
+    return {'paused': bool(getattr(hub, 'paused', False)) if hub is not None else False,
+            'draining': bool(getattr(m, 'batches_draining', False)),
+            'active_batches': len(m.store.hidden_job_ids())}
+
+
+@router.post('/inference/control')
+def batch_control(body: dict, request: Request):
+    """全局批量控制：pause / resume / drain / abort，只作用于对外批量任务。"""
+    m = manager(request)
+    action = str(body.get('action') or '').strip().lower()
+    hard = bool(body.get('hard', True))
+    if action == 'pause':
+        m.pause_batches(True, hard=hard)
+    elif action == 'resume':
+        m.pause_batches(False)
+    elif action == 'drain':
+        m.set_batch_draining(bool(body.get('enabled', True)))
+    elif action == 'abort':
+        m.abort_batches()
+    else:
+        raise VoiceError('BATCH_BAD_ACTION', 'action 只支持 pause / resume / drain / abort',
+                         stage='批量控制')
+    hub = getattr(getattr(m, 'handoff', None), 'hub', None)
+    return {'paused': bool(getattr(hub, 'paused', False)) if hub is not None else False,
+            'draining': bool(getattr(m, 'batches_draining', False)),
+            'active_batches': len(m.store.hidden_job_ids())}
+
+
 @router.post('/inference/batches', status_code=202)
 def create_batch(body: BatchCreateRequest, request: Request):
     m = manager(request)
+    # 重试幂等：同一个 request_id 直接拿回原来的 batch，不重复建任务。
+    if body.request_id:
+        existing = m.store.find_by_request_id(body.request_id)
+        if existing is not None:
+            return _batch_view(m, existing['id'])
+    if getattr(m, 'batches_draining', False):
+        raise VoiceError('BATCH_DRAINING', '批量推理正在排空，暂不接受新批次', stage='批量推理')
     segments = []
     for item in body.items:
         segment = {'text': item.text}
         if item.id:
             segment['source_id'] = item.id
         segments.append(segment)
-    job_id = m.submit(body.title, body.voice_id, segments, overrides=body.overrides,
-                      inference_mode='batch', dispatch_hidden=True)
+    try:
+        job_id = m.submit(body.title, body.voice_id, segments, overrides=body.overrides,
+                          inference_mode='batch', dispatch_hidden=True, request_id=body.request_id)
+    except IntegrityError:
+        # 两个并发请求同时到达时，唯一索引只会让一个写入；另一个回到已有批次。
+        existing = m.store.find_by_request_id(body.request_id)
+        if existing is None:
+            raise
+        return _batch_view(m, existing['id'])
     m.dispatch_job(job_id, priority=body.priority)
     return _batch_view(m, job_id)
 

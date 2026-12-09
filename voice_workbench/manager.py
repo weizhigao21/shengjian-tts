@@ -41,6 +41,7 @@ class Manager(BatchExecution, InferenceTelemetry):
         self.lock = threading.RLock()
         self.wake = threading.Event()
         self.stopping = threading.Event()
+        self.batches_draining = False
         self.current = None
         self.last_execution = None
         for folder in ("audio", "logs", "temporary"):
@@ -94,7 +95,7 @@ class Manager(BatchExecution, InferenceTelemetry):
 
     def submit(self, title, model_name, segments, overrides=None, job_id=None, script=None, workflow_key=None,
                use_preset=True, record_only=False, delivery_ack=False, script_mentions=None, editor_state=None,
-               inference_mode="auto", dispatch_hidden=False):
+               inference_mode="auto", dispatch_hidden=False, request_id=None):
         # Validation and enqueue must be atomic with model deletion/reconfiguration.
         with self.lock:
             if self.stopping.is_set():
@@ -107,11 +108,11 @@ class Manager(BatchExecution, InferenceTelemetry):
             record_only = record_only or bool(workflow_key) or title in WORKFLOW_TITLES
             return self._submit(title, model_name, segments, overrides, job_id, script, workflow_key,
                                 use_preset, record_only, delivery_ack, script_mentions, editor_state,
-                                inference_mode, dispatch_hidden)
+                                inference_mode, dispatch_hidden, request_id)
 
     def _submit(self, title, model_name, segments, overrides=None, job_id=None, script=None, workflow_key=None,
                 use_preset=True, record_only=False, delivery_ack=False, script_mentions=None, editor_state=None,
-                inference_mode="auto", dispatch_hidden=False):
+                inference_mode="auto", dispatch_hidden=False, request_id=None):
         if not segments or any(not s["text"].strip() for s in segments):
             raise VoiceError("EMPTY_TEXT", "文本不能为空", "检查字幕中的空白片段。", "提交")
         if job_id:
@@ -139,7 +140,7 @@ class Manager(BatchExecution, InferenceTelemetry):
             else:
                 job_id = self.store.create(title, voice, fingerprint, segments, script, provenance, workflow_key,
                                            record_only, delivery_ack, script_mentions, editor_state,
-                                           dispatch_hidden=dispatch_hidden)
+                                           dispatch_hidden=dispatch_hidden, request_id=request_id)
             self._auto_dispatch(job_id)
             self.wake.set()
         return job_id
@@ -235,6 +236,33 @@ class Manager(BatchExecution, InferenceTelemetry):
         except Exception as exc:              # noqa: BLE001 - 分流是加法，不能拖垮提交
             print(f"[dispatch] 批量推理分流失败，留在本地生成: {exc}", flush=True)
             return 0
+
+    def pause_batches(self, paused, hard=False):
+        """全局暂停/恢复对外批量推理；用户作品不在这个范围内。"""
+        hub = getattr(getattr(self, "handoff", None), "hub", None)
+        if hub is not None:
+            if paused:
+                hub.pause(hard=hard)
+            else:
+                hub.resume()
+        with self.lock:
+            if paused and hard:
+                for job_id in self.store.hidden_job_ids():
+                    self._interrupt_active(job_id)
+            keep = {} if paused or hub is None else hub.dispatched_items()
+            still = set() if paused or hub is None else getattr(hub, "paused_jobs", set())
+            self.store.pause_hidden(paused, keep_paused=keep, keep_jobs=still)
+            self.wake.set()
+
+    def abort_batches(self):
+        """取消所有还在排队/运行的对外批量任务。"""
+        ids = self.store.hidden_job_ids()
+        for job_id in ids:
+            self.cancel(job_id)
+        return len(ids)
+
+    def set_batch_draining(self, draining):
+        self.batches_draining = bool(draining)
 
     def cancel(self, job_id, generation=None):
         with self.lock:

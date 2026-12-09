@@ -69,6 +69,59 @@ def test_batch_api_pause_cancel_and_resume(tmp_path):
         assert missing.status_code != 200
 
 
+def test_batch_api_request_id_is_idempotent(tmp_path):
+    with TestClient(create_app(tmp_path / "data", ControlledRunner())) as client:
+        payload = {
+            "voice_id": "default",
+            "request_id": "program-a-batch-001",
+            "items": [{"id": "line-a", "text": "一"}, {"id": "line-b", "text": "二"}],
+        }
+        first = client.post("/inference/batches", json=payload)
+        second = client.post("/inference/batches", json=payload)
+        assert first.status_code == second.status_code == 202
+        assert second.json()["batch_id"] == first.json()["batch_id"]
+
+        other = client.post("/inference/batches", json={**payload, "request_id": "program-a-batch-002"})
+        assert other.json()["batch_id"] != first.json()["batch_id"]
+
+        bad = client.post("/inference/batches", json={**payload, "request_id": "含 空格"})
+        assert bad.status_code == 422
+
+
+def test_batch_api_global_control_pause_drain_and_abort(tmp_path):
+    runner = ControlledRunner()
+    runner.block.set()
+    with TestClient(create_app(tmp_path / "data", runner)) as client:
+        created = client.post("/inference/batches", json={
+            "voice_id": "default", "request_id": "global-control-1",
+            "items": [{"id": "a", "text": "一"}, {"id": "b", "text": "二"}],
+        }).json()
+        batch_id = created["batch_id"]
+        manager = client.app.state.manager
+        wait_job(manager.store.get, batch_id, ("running",))
+
+        paused = client.post("/inference/control", json={"action": "pause", "hard": False}).json()
+        assert paused["paused"] is True
+        assert client.get(f"/inference/batches/{batch_id}").json()["paused"] is True
+
+        client.post("/inference/control", json={"action": "drain"})
+        rejected = client.post("/inference/batches", json={
+            "voice_id": "default", "items": [{"text": "新批次"}],
+        })
+        assert rejected.status_code == 400
+        # 同一个幂等键仍可取回原批次，排空不惩罚重试。
+        replay = client.post("/inference/batches", json={
+            "voice_id": "default", "request_id": "global-control-1",
+            "items": [{"id": "a", "text": "一"}, {"id": "b", "text": "二"}],
+        })
+        assert replay.status_code == 202 and replay.json()["batch_id"] == batch_id
+
+        resumed = client.post("/inference/control", json={"action": "resume"}).json()
+        assert resumed["paused"] is False
+        client.post("/inference/control", json={"action": "abort"})
+        assert wait_job(manager.store.get, batch_id, ("cancelled",))["status"] == "cancelled"
+
+
 def test_batch_api_rejects_blank_text(tmp_path):
     with TestClient(create_app(tmp_path / "data", ControlledRunner())) as client:
         response = client.post("/inference/batches", json={
