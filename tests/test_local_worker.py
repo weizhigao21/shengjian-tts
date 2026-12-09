@@ -177,6 +177,45 @@ def test_partial_local_failure_still_returns_the_good_segments(manager):
     assert manager.store.get(job)["segments"][0]["status"] == "done"
 
 
+def test_the_local_worker_stops_when_the_master_takes_the_task_back(manager):
+    """主端撤下这一单后，本机必须立刻停手——以前它不看指令，会把整批算完。
+
+    算完也交不回去（账本已经不认这单），音频白烧一遍显存；紧接着同一段被
+    重新派发、又算一遍，用户看到的就是「算完就丢、丢了再算」。
+    """
+    hub = manager.handoff.hub
+    hub.plan("作品", "voice-1", None, [{"idx": 1, "text": "一"}, {"idx": 2, "text": "二"}],
+             chunk=2, job="job-1")
+    task = hub.claim("master-local", "本机", ["voice-1"])
+
+    running = []
+
+    def submit(title, voice, segments, overrides=None, **kwargs):
+        # 一单永远算不完：模拟「正在跑的时候主端把它撤了」。
+        local = manager.store.create(title, {"id": "voice-1"}, "fp-voice-1", segments)
+        running.append(local)
+        return local
+
+    manager.submit = submit
+    hub.cancel_task(task["id"])
+
+    w = worker(manager)
+    w._run_task(hub, task)
+
+    assert w.current == "", "撤单之后不能还挂着这一单"
+    assert w.finished == 0 and w.failed == 0, "被撤下的任务既不算完成也不算失败"
+    assert hub.tasks[task["id"]]["state"] == p.CANCELLED
+    assert manager.store.get(running[0])["status"] == "cancelled", "本机引擎必须真的停下"
+
+
+def test_a_report_for_a_task_the_ledger_no_longer_knows_does_not_raise(manager):
+    """账本换了会话/撤了任务，上报抛 PermissionError；不能让整轮直接炸掉。"""
+    w = worker(manager)
+    hub = manager.handoff.hub
+    w._report(hub, "task-that-vanished", p.DONE, 0, 0)
+    assert hub.snapshot()["counts"][p.DONE] == 0
+
+
 def test_lease_is_renewed_while_the_local_job_runs(manager, tmp_path):
     """生成本来就可能超过 90 秒租约（冷加载）：续租必须跟得上。
 

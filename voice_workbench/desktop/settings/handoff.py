@@ -71,7 +71,8 @@ class PairingEntry(QWidget):
         peers = len(dispatch.get("peers") or [])
         # 「交回」是收到文件，「装回」是进了作品。设置页这一行是唯一恒定可见的位置，
         # 只报交回会让用户去作品里找不到那一段。
-        pool = f"任务 {done} / {total} 段已交回" + (f" · 装回作品 {adopted} 段" if adopted else "")
+        # `total` / `done` 是**任务数**，`adopted` 是**段数**：两者不能写同一个单位。
+        pool = f"任务 {done} / {total} 个已完成" + (f" · 装回作品 {adopted} 段" if adopted else "")
         if phase == "preparing":
             prepared = state.get("prepared") or {}
             text = f"正在整理清单 · {prepared.get('done', 0)} / {prepared.get('files', 0)} 个文件"

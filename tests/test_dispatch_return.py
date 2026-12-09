@@ -158,6 +158,66 @@ def test_a_wrong_index_is_refused_so_audio_cannot_land_on_the_wrong_row(manager,
     assert str(error.value) == "DISPATCH_BAD_REQUEST"
 
 
+def test_a_replayed_return_does_not_undo_an_adoption(manager, tmp_path):
+    """重启后同一份音频被再走一遍回填：不能把「已装回」改写成「未采用」。
+
+    真实账本里 301 个完成任务有 176 个「既采纳又跳过」：第二次回填把回执和
+    计数改了回去，界面于是显示一半装上、一半丢掉。
+    """
+    job_id = make_job(manager, ["第一段"])
+    segment = only_segment(manager, job_id)
+    adopter = ResultAdopter(manager)
+    hub = MasterHub(tmp_path / "dispatch", on_result=adopter.adopt)
+    hub.plan("作品", "voice-1", None, [{"idx": segment["idx"], "text": segment["text"]}], job=job_id)
+    task = hub.claim("slave-a", "STUDIO")
+
+    data = real_wav(tmp_path / "first.wav").read_bytes()
+    hub.accept_result("slave-a", task["id"], segment["idx"], data,
+                      hashlib.sha256(data).hexdigest())
+    landed = hub.inbox / task["id"] / f"{int(segment['idx']):04d}.wav"
+
+    again = hub._return(dict(hub.tasks[task["id"]]), segment["idx"], landed)
+
+    assert again["adopted"] is True and again.get("duplicate") is True
+    assert hub.snapshot()["returned"] == {"adopted": 1, "skipped": 0}, "计数不能被重放翻倍/翻面"
+    assert only_segment(manager, job_id)["audio"] == hashlib.sha256(
+        ("fp-1\n第一段").encode("utf-8")).hexdigest() + ".wav"
+    assert (manager.root / "audio" / only_segment(manager, job_id)["audio"]).read_bytes() == data
+
+
+def test_a_voided_receipt_gives_the_segment_back_to_the_local_queue(manager, tmp_path):
+    """任务被撤下后迟到的音频装不回去，但那段不能永远卡在「派活暂停」。"""
+    job_id = make_job(manager, ["第一段", "第二段"])
+    segment = only_segment(manager, job_id)
+    hub = MasterHub(tmp_path / "dispatch")
+    hub.plan("作品", "voice-1", None, [{"idx": segment["idx"], "text": segment["text"]}], job=job_id)
+    task = hub.claim("slave-a", "STUDIO")
+    hub.cancel_task(task["id"])
+    released = []
+    hub.on_release = lambda job, idxs: released.append((job, list(idxs))) or len(idxs)
+
+    hub._release_item(dict(hub.tasks[task["id"]]), segment["idx"], "任务已取消")
+
+    assert released == [(job_id, [segment["idx"]])]
+
+
+def test_a_segment_still_covered_by_another_task_stays_put(manager, tmp_path):
+    """同一段已经被新任务接住时不许放开：否则本地和从机会同时算它。"""
+    job_id = make_job(manager, ["第一段"])
+    segment = only_segment(manager, job_id)
+    hub = MasterHub(tmp_path / "dispatch")
+    hub.plan("作品", "voice-1", None, [{"idx": segment["idx"], "text": segment["text"]}], job=job_id)
+    first = hub.claim("slave-a", "STUDIO")
+    hub.cancel_task(first["id"])
+    hub.plan("作品", "voice-1", None, [{"idx": segment["idx"], "text": segment["text"]}], job=job_id)
+    released = []
+    hub.on_release = lambda job, idxs: released.append((job, list(idxs))) or len(idxs)
+
+    hub._release_item(dict(hub.tasks[first["id"]]), segment["idx"], "任务已取消")
+
+    assert released == [], "还有别的任务占着这一段，不能提前放开"
+
+
 def test_a_returned_wav_lands_in_the_work_through_the_real_http_path(tmp_path):
     """走一遍真实的 HTTP 回传：路径里的 idx 是字符串，转换成 int 再匹配片段。
 

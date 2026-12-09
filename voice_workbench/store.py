@@ -96,7 +96,11 @@ class Store:
                          "audio_storage": "TEXT NOT NULL DEFAULT 'permanent'", "delivery_ack": "INTEGER NOT NULL DEFAULT 0",
                          "audio_expires": "REAL", "audio_released": "REAL", "audio_release_reason": "TEXT",
                          "inference_mode": "TEXT NOT NULL DEFAULT 'auto'", "inference": "TEXT",
-                         "queue_paused": "INTEGER NOT NULL DEFAULT 0"},
+                         "queue_paused": "INTEGER NOT NULL DEFAULT 0",
+                         # 谁按下的暂停：dispatch=派活池占着、manual=用户按的、
+                         # hidden=对外批量全局暂停。只有 dispatch 允许在池子清空
+                         # 后被自动放开；用户按下的暂停必须活过重启。
+                         "pause_reason": "TEXT"},
         }.items():
             existing = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
             for name, declaration in fields.items():
@@ -314,10 +318,10 @@ class Store:
         """
         with self.lock, self.db:
             cursor = self.db.execute(
-                """UPDATE segments SET queue_paused=?
+                """UPDATE segments SET queue_paused=?, pause_reason=?
                    WHERE job_id IN (SELECT id FROM jobs WHERE dispatch_hidden=1 AND deleted=0
                                     AND status IN ('queued','running'))""",
-                (1 if paused else 0,))
+                (1 if paused else 0, "hidden" if paused else None))
             changed = bool(cursor.rowcount)
             if not paused:
                 jobs = sorted({str(job) for job in (keep_jobs or []) if job})
@@ -325,7 +329,7 @@ class Store:
                     chunk = jobs[start:start + 900]
                     marks = ",".join("?" for _ in chunk)
                     self.db.execute(
-                        f"""UPDATE segments SET queue_paused=1
+                        f"""UPDATE segments SET queue_paused=1, pause_reason='hidden'
                             WHERE job_id IN ({marks})
                               AND job_id IN (SELECT id FROM jobs
                                              WHERE dispatch_hidden=1 AND deleted=0)""",
@@ -336,7 +340,7 @@ class Store:
                         chunk = values[start:start + 900]
                         marks = ",".join("?" for _ in chunk)
                         self.db.execute(
-                            f"""UPDATE segments SET queue_paused=1
+                            f"""UPDATE segments SET queue_paused=1, pause_reason='hidden'
                                 WHERE job_id=? AND idx IN ({marks})
                                   AND job_id IN (SELECT id FROM jobs
                                                  WHERE dispatch_hidden=1 AND deleted=0)""",
@@ -492,11 +496,27 @@ class Store:
         """
         with self.lock, self.db:
             cursor = self.db.execute("""UPDATE segments SET status='done',audio=?,error=NULL,cached=0,
+                queue_paused=0,pause_reason=NULL,
                 duration=COALESCE(?,duration),generation_seconds=COALESCE(?,generation_seconds),
                 inference=COALESCE(?,inference)
                 WHERE job_id=? AND idx=? AND status IN ('queued','failed')""",
                 (audio, duration, generation_seconds,
                  json.dumps(inference) if inference else None, job_id, index))
+            self._refresh(job_id)
+            return bool(cursor.rowcount)
+
+    def unadopt(self, job_id, index, audio, reason=""):
+        """把刚登记成 done 的一段退回 queued：文件没落地成功时的回滚。
+
+        只在「这一行的音频仍是本次登记的那个名字」时回滚，避免把别人刚写好的
+        结果又推回排队。回填顺序是「先认领这一行、再把文件放到目标位置」，
+        移动失败时用它把账本恢复成可再算的状态，而不是留一条指向空文件的行。
+        """
+        with self.lock, self.db:
+            cursor = self.db.execute(
+                """UPDATE segments SET status='queued',audio=NULL,error=?,duration=NULL
+                   WHERE job_id=? AND idx=? AND status='done' AND audio=?""",
+                (str(reason or "音频落地失败，已放回队列"), job_id, index, str(audio)))
             self._refresh(job_id)
             return bool(cursor.rowcount)
 
@@ -516,21 +536,24 @@ class Store:
             self.db.execute("UPDATE segments SET status='queued',error=NULL WHERE job_id=? AND idx=? AND status='running'", (job_id, index))
             self._refresh(job_id)
 
-    def pause_generation(self, job_id, generation, paused, keep_paused=None):
+    def pause_generation(self, job_id, generation, paused, keep_paused=None, reason="manual"):
         """暂停/恢复一整代。
 
         `resume` 时如果 `keep_paused` 非空，这些 idx 仍保持暂停：它们还在派活
         池里，本地队列一放开就会和远端重复计算。整个更新在同一个事务里完成，
         本地取活看到的要么是「全暂停」，要么是「只放开没派出去的那些」。
+
+        `reason` 记下这一次暂停是谁按的：用户按的（manual）不能被池子清空时
+        的自动放开收走，否则「我明明暂停了，它自己又跑起来」。
         """
         with self.lock, self.db:
             if paused:
                 cursor = self.db.execute(
-                    """UPDATE segments SET queue_paused=1 WHERE job_id=? AND generation=?""",
-                    (job_id, generation))
+                    """UPDATE segments SET queue_paused=1, pause_reason=? WHERE job_id=? AND generation=?""",
+                    (str(reason or "manual"), job_id, generation))
                 return bool(cursor.rowcount)
             cursor = self.db.execute(
-                """UPDATE segments SET queue_paused=0 WHERE job_id=? AND generation=?""",
+                """UPDATE segments SET queue_paused=0, pause_reason=NULL WHERE job_id=? AND generation=?""",
                 (job_id, generation))
             changed = bool(cursor.rowcount)
             idxs = sorted({int(idx) for idx in (keep_paused or [])})
@@ -538,25 +561,67 @@ class Store:
                 chunk = idxs[start:start + 900]
                 marks = ",".join("?" for _ in chunk)
                 self.db.execute(
-                    f"""UPDATE segments SET queue_paused=1
+                    f"""UPDATE segments SET queue_paused=1, pause_reason='dispatch'
                         WHERE job_id=? AND generation=? AND idx IN ({marks})""",
                     [job_id, generation, *chunk])
             return changed
 
-    def pause_segments(self, job_id, idxs, paused):
+    def pause_segments(self, job_id, idxs, paused, reason="dispatch"):
         """只暂停指定片段（自动派发用）：本地队列按 queue_paused=0 取活，会跳过它们。
 
         为什么不复用 pause_generation：那个按整个 generation 暂停，会把留在本地的
         段（从机缺音色、多音色对白）一起停掉。这里精确到 idx，本地照常算自己那份。
+
+        放开时同时清掉 `pause_reason`：只有派活占着的暂停能被这样放开，用户
+        按下的暂停走 `pause_generation`，不在这里的范围里。
         """
         idxs = [int(idx) for idx in (idxs or [])]
         if not idxs:
             return 0
         with self.lock, self.db:
             cursor = self.db.executemany(
-                """UPDATE segments SET queue_paused=? WHERE job_id=? AND idx=? AND status='queued'""",
-                [(int(paused), job_id, idx) for idx in idxs])
+                """UPDATE segments SET queue_paused=?, pause_reason=?
+                   WHERE job_id=? AND idx=? AND status='queued'""",
+                [(int(paused), (str(reason or "dispatch") if paused else None), job_id, idx)
+                 for idx in idxs])
             return cursor.rowcount
+
+    def release_orphan_pauses(self, covered=None, jobs=None):
+        """把所有「因派活而暂停、现在池子里已经没人认领」的片段放开。
+
+        这是「生成完被丢掉」那个死循环的兜底：任务被丢弃/取消后，片段如果
+        一直保持 `queue_paused=1`，本地队列（`next` 只取 0）不取、派活池又
+        没有这条任务，谁都不会再算它。池子里没有活跃任务覆盖的 idx 必须回到
+        本地队列，否则它只能等到用户手动清空任务池。
+
+        `covered` 是 `{job_id: [idx]}`（`hub.dispatched_items()`）；`jobs` 限定
+        只处理这几个作品，不给就全库扫。只动 `pause_reason='dispatch'` 的行：
+        用户自己暂停的（manual）与对外批量全局暂停的（hidden）都不在此列。
+        """
+        scope = {str(job) for job in (jobs or []) if job}
+        keep = {str(job): {int(idx) for idx in (idx_list or [])}
+                for job, idx_list in (covered or {}).items()}
+        with self.lock, self.db:
+            clause = ["status='queued'", "queue_paused=1",
+                      "(pause_reason IS NULL OR pause_reason='dispatch')"]
+            params = []
+            if scope:
+                marks = ",".join("?" for _ in scope)
+                clause.append(f"job_id IN ({marks})")
+                params.extend(sorted(scope))
+            rows = self.db.execute(
+                "SELECT job_id, idx FROM segments WHERE " + " AND ".join(clause), params).fetchall()
+            released = []
+            for job_id, idx in rows:
+                job_id, idx = str(job_id), int(idx)
+                if idx in keep.get(job_id, ()):
+                    continue            # 池子里还有任务占着这一段，继续按住
+                released.append((job_id, idx))
+            for job_id, idx in released:
+                self.db.execute(
+                    """UPDATE segments SET queue_paused=0, pause_reason=NULL
+                       WHERE job_id=? AND idx=? AND status='queued'""", (job_id, idx))
+            return len(released)
 
     def generation_progress(self, job_id, generation, pending=False):
         """Compact completion feed; never deserialize all voice/model snapshots.

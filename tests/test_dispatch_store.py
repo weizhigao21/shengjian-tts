@@ -279,6 +279,20 @@ def test_store_status_is_reported_for_diagnostics(tmp_path):
 # -- 多进程：账本就是队列，不需要「谁是主」 --------------------------------
 
 
+def test_clearing_the_pool_empties_the_ledger_and_announces_the_jobs(tmp_path):
+    """界面上的「清空池子」：池子回到零，账本也一起清，并把作品号交给本地队列放行。"""
+    hub = MasterHub(tmp_path / "dispatch")
+    plan(hub, texts=("一", "二"), chunk=1, job="job-1")
+    seen = []
+    hub.on_discard = lambda jobs: seen.append(list(jobs))
+
+    hub.reset()
+
+    assert hub.snapshot()["total"] == 0
+    assert seen and seen[0] == ["job-1"], "本地队列要靠它把派活暂停放开"
+    assert MasterHub(tmp_path / "dispatch").snapshot()["total"] == 0, "重启后也不该把旧任务读回来"
+
+
 def test_two_processes_never_hand_out_the_same_task(tmp_path):
     """两个进程共用一本账：领活是一次原子更新，做完再回来领下一条。"""
     first = MasterHub(tmp_path)

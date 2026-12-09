@@ -101,6 +101,27 @@ def test_resume_generation_keeps_dispatched_segments_paused(tmp_path):
     assert paused == [1, 0, 0], "仍在池子里的 idx 不能跟着恢复"
 
 
+def test_a_dispatch_pause_is_released_once_the_pool_has_nothing_left(tmp_path):
+    """池子里已经没有任务占着的片段，不能继续以「派活暂停」把本地队列堵死。
+
+    真实账本里这样卡过 5000 多段：池子空了，片段 `queue_paused=1`，本地不取、
+    从机也不再派，只能等用户手动清空任务池。
+    """
+    store = Store(tmp_path)
+    job = store.create("作品", {"id": "voice-1"}, "fp-1",
+                       [{"text": "一"}, {"text": "二"}, {"text": "三"}])
+
+    store.pause_generation(job, 1, True)
+    assert store.release_orphan_pauses({}) == 0, "用户自己按的暂停不能动"
+
+    store.pause_generation(job, 1, False)
+    store.pause_segments(job, [2], True)
+    assert store.release_orphan_pauses({job: [2]}) == 0, "还被池子占着的不能放开"
+    assert store.release_orphan_pauses({}) == 1, "池子空了就该还给本地队列"
+    assert [item["queue_paused"] for item in store.get(job)["segments"]] == [0, 0, 0]
+    assert store.next(job) is not None, "放开之后本地队列必须真的能捡到活"
+
+
 def test_manager_pause_wires_hub_and_local_queue(tmp_path):
     store = Store(tmp_path)
     job = store.create("作品", {"id": "voice-1"}, "fp-1",

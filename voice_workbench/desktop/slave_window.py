@@ -317,6 +317,12 @@ class SlaveConsole(QWidget):
         state = agent.get("state") or "off"
         task = agent.get("task") or {}
         received, finished = agent.get("received") or 0, agent.get("finished") or 0
+        # 交回不等于装进作品：主电脑拒收的那些段必须在这里有一笔，否则用户
+        # 只知道「交回了」，却在自己的作品里找不到这一段。
+        skipped = int(agent.get("skipped") or 0)
+        handoff_line = f"已接 {received} 单 · 交回 {finished} 单"
+        if skipped:
+            handoff_line += f" · {skipped} 段主电脑未采用"
         connected = state not in ("off",)
         self.connect_button.setEnabled(not connected)
         self.address.setEnabled(not connected)
@@ -347,7 +353,7 @@ class SlaveConsole(QWidget):
             else:
                 self.task_state.setText("已连上，等待主电脑派活")
                 voices = agent.get("voices") or []
-                self.task_note.setText(f"已接 {received} 单 · 交回 {finished} 单"
+                self.task_note.setText(handoff_line
                                        + (f" · 本机 {len(voices)} 个音色" if voices else ""))
             self.task_progress.setRange(0, 100)
             self.task_progress.setValue(0)
@@ -358,12 +364,12 @@ class SlaveConsole(QWidget):
             self.task_state.setText(f"正在生成 {done} / {total} 段")
             # 百分比写进这一行：进度条很窄，屏幕阅读器与远看都指望这行。
             self.task_note.setText(f"{percent}% · 来自「{task.get('title') or '主电脑'}」"
-                                   f" · 已接 {received} 单 / 交回 {finished} 单")
+                                   f" · {handoff_line}")
             self.task_progress.setRange(0, 100)
             self.task_progress.setValue(percent)
         else:
             self.task_state.setText("连不上主电脑")
-            self.task_note.setText(f"已接 {received} 单 · 交回 {finished} 单")
+            self.task_note.setText(handoff_line)
             self.task_progress.setRange(0, 100)
             self.task_progress.setValue(0)
         error = agent.get("error") or ""

@@ -137,9 +137,11 @@ def expire(hub: "MasterHub"):
     #
     # 但**登记过的从机不能删**：token 就存在这条记录里，删掉等于每次空闲
     # 一分钟后都要重新登记。改成标成离线，界面只读在线的（snapshot 过滤）。
-    from .hub import PEER_TTL           # 延迟导入，避免 hub 加载时循环依赖
+    from .hub import PEER_TTL, MASTER_LOCAL     # 延迟导入，避免 hub 加载时循环依赖
     gone = [key for key, peer in hub.peers.items()
-            if now - float(peer.get("seen") or 0) > PEER_TTL]
+            if now - float(peer.get("seen") or 0) > PEER_TTL
+            and str(peer.get("id") or "") != MASTER_LOCAL
+            and not peer.get("local")]
     for key in gone:
         peer = hub.peers[key]
         if peer.get("token_sha256"):

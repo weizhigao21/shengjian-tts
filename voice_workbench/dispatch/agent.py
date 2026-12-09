@@ -78,6 +78,9 @@ class Agent:
         self.done = 0
         self.received = 0
         self.finished = 0
+        # 交回了、但主电脑没有装回作品的段数。和 error 分开：这不是本机失败，
+        # 界面上要说清「主电脑没采用」，否则用户会去作品里找一段根本不存在的音频。
+        self.skipped = 0
         self.error = ""
         # 主端说「池子里有活，但你缺那个音色」时的那句话。它和 error 分开：
         # 这不是故障，是缺少前置条件——界面该显示「去交接」，而不是红字报错。
@@ -243,6 +246,7 @@ class Agent:
                     "tasks": ([{"id": task["id"], "title": task["title"], "total": task["total"],
                                 "done": self.done}] if task else []),
                     "received": self.received, "finished": self.finished,
+                    "skipped": self.skipped,
                     "voices": list(self.declared or []),
                     "hint": self.hint,
                     "error": self.error, "events": list(self.events)[-6:]}
@@ -278,6 +282,7 @@ class Agent:
             "tasks": [item["task"] for item in active if item.get("task")],
             "received": sum(int(item.get("received") or 0) for item in states),
             "finished": sum(int(item.get("finished") or 0) for item in states),
+            "skipped": sum(int(item.get("skipped") or 0) for item in states),
             "voices": next((item.get("voices") for item in states if item.get("voices")), []),
             "hint": next((item.get("hint") for item in states if item.get("hint")), ""),
             "error": next((item.get("error") for item in states if item.get("error")), ""),
@@ -516,6 +521,8 @@ class Agent:
             if isinstance(answer, dict) and answer.get("adopted") is False:
                 # 交回了但没进作品：原因（本地正在生成 / 已有音频）要当场说出来，
                 # 否则用户只看得到「已交回」，却在作品里找不到这一段。
+                with self.lock:
+                    self.skipped += 1
                 self._note(f"第 {index} 段交回了，主电脑没有采用："
                            f"{answer.get('reason') or '未知原因'}", "warn")
         self._report(task, p.DONE, done=len(segments), total=len(segments))
@@ -836,6 +843,8 @@ class Agent:
                 # 把它写成警告会让人以为作品里少了这一段。
                 if (isinstance(answer, dict) and answer.get("adopted") is False
                         and not answer.get("duplicate")):
+                    with self.lock:
+                        self.skipped += 1
                     self._note(f"第 {item['idx']} 段交回了，主电脑没有采用："
                                f"{answer.get('reason') or '未知原因'}", "warn")
                 return True

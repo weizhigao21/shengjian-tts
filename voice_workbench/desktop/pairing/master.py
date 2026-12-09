@@ -148,6 +148,35 @@ class MasterPanel(QWidget):
         self.local_check.toggled.connect(lambda on: self.set_toggle("master_worker", on))
         self.local_until = 0.0
         self.pool_card.layout().addWidget(self.local_check)
+
+        # 本机工人这一行的实际状态：正在算哪一单、完成/失败几单、上次为什么停。
+        # 只给一个勾选框时，勾着但工人在报错（比如本机没有那个音色、引擎起不来）
+        # 是完全看不出来的。
+        self.local_note = label("", "hint")
+        self.local_note.setWordWrap(True)
+        self.local_note.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        self.local_note.hide()
+        self.pool_card.layout().addWidget(self.local_note)
+
+        # 池子的两个「收尾」动作。没有它们时，池子一旦出错（旧会话残留、
+        # 片段卡在派活暂停）用户唯一的办法是关掉连接再开，或者等重启。
+        self.failed_ids = []
+        pool_actions = QWidget()
+        pool_actions_layout = QHBoxLayout(pool_actions)
+        pool_actions_layout.setContentsMargins(18, 0, 18, 12)
+        pool_actions_layout.setSpacing(8)
+        pool_actions_layout.addStretch()
+        self.retry_button = button("重派失败", self.retry_failed, "retry", "ghost")
+        self.retry_button.setToolTip("把失败的批次放回池子重派；已交回的条目不重算。")
+        self.retry_button.setEnabled(False)
+        pool_actions_layout.addWidget(self.retry_button)
+        self.clear_button = button("清空池子", self.clear_pool, "export", "ghost")
+        self.clear_button.setToolTip(
+            "撤下池子里没算完的活，被占住的片段还给本机继续生成。"
+            "任务池清空后不会再有「暂停中但没人算」的片段。")
+        pool_actions_layout.addWidget(self.clear_button)
+        self.pool_card.layout().addWidget(pool_actions)
+
         layout.addWidget(self.pool_card)
 
         # -- ③ 已连的设备 --------------------------------------------------
@@ -369,6 +398,52 @@ class MasterPanel(QWidget):
                         lambda result: self.poll(),
                         lambda message: self.dispatch_label.setText("任务池操作失败：" + str(message)))
 
+    def clear_pool(self):
+        """清空池子：没算完的活撤下，被占住的片段还给本机继续生成。
+
+        这是「池子出问题」时的收尾动作：以前没有它，片段可能永远停在
+        「派活暂停」——本地不取、从机也不再派，用户只能重启碰运气。
+        """
+        self.clear_button.setEnabled(False)
+
+        def done(result):
+            self.clear_button.setEnabled(True)
+            resumed = int(result.get("resumed") or 0) + int(result.get("released") or 0)
+            self.dispatch_label.setText(
+                f"任务池已清空，{resumed} 段还给本机继续生成。" if resumed
+                else "任务池已清空，没有需要还给本机的片段。")
+            self.poll()
+
+        def failed(message):
+            self.clear_button.setEnabled(True)
+            self.dispatch_label.setText("清空任务池失败：" + str(message))
+
+        self.owner.call(lambda client: checked(client.post("/handoff/dispatch/clear")),
+                        done, failed)
+
+    def retry_failed(self):
+        """把失败的批次放回池子；已经交回的条目不重算。"""
+        ids = list(self.failed_ids)
+        if not ids:
+            return
+        self.retry_button.setEnabled(False)
+
+        def done(result):
+            self.retry_button.setEnabled(True)
+            retried = int(result.get("retried") or 0)
+            self.dispatch_label.setText(
+                f"重派了 {retried} 个任务，从机会来领。" if retried
+                else "没有可重派的任务（可能已经被别的入口重派了）。")
+            self.poll()
+
+        def failed(message):
+            self.retry_button.setEnabled(True)
+            self.dispatch_label.setText("重派失败：" + str(message))
+
+        self.owner.call(lambda client: checked(client.post("/handoff/dispatch/retry",
+                                                           json={"task_ids": ids})),
+                        done, failed)
+
     def dispatch_plan(self):
         """把当前作品里还没生成的片段放进任务池。
 
@@ -384,8 +459,10 @@ class MasterPanel(QWidget):
         def planned(result):
             self.dispatch_button.setEnabled(True)
             created, reused = len(result.get("created") or []), result.get("reused") or 0
+            chunk = int(result.get("chunk") or self.state_chunk or 1)
             self.dispatch_label.setText(
-                f"已派 {created} 段" + (f"（{reused} 段之前就在池子里）" if reused else "")
+                f"已派 {created} 个任务（每个 {chunk} 条）"
+                + (f"，另有 {reused} 个之前就在池子里" if reused else "")
                 + "。从机连上后会自己来领。")
             self.poll()
 
@@ -406,8 +483,13 @@ class MasterPanel(QWidget):
             "任务池已暂停：不再发新活；恢复后继续派发。" if self.paused
             else "暂停后不再给从机发新活；正在跑的这一批会跑完。")
         counts = snapshot.get("counts") or {}
-        total = snapshot.get("total") or 0
+        # `total` / `counts` 是**任务数**（一个任务 = 一批文本，`chunk` 条），
+        # `returned` 是**段数**。以前两者都写成「段」，于是 8 段的任务在界面上
+        # 显示成「0/1 段已交回」，用户以为只派出去 1 段。
+        total = int(snapshot.get("total") or 0)
         failed = snapshot.get("failed") or []
+        self.failed_ids = [str(item.get("id")) for item in failed if item.get("id")]
+        self.retry_button.setEnabled(bool(self.failed_ids))
         returned = snapshot.get("returned") or {}
         adopted = int(returned.get("adopted") or 0)
         skipped = int(returned.get("skipped") or 0)
@@ -420,29 +502,57 @@ class MasterPanel(QWidget):
             self.local_check.blockSignals(True)
             self.local_check.setChecked(snapshot.get("master_worker") is not False)
             self.local_check.blockSignals(False)
+        self._render_local_worker(snapshot)
         if not total:
             # 没派过活：这一行是「下一步做什么」，不是空状态。
             self.dispatch_label.setText("还没有派过活。从主界面打开一个作品，点这里派发。")
             self.dispatch_label.setToolTip("")
             return
-        done, running = counts.get("done", 0), counts.get("running", 0)
-        if failed:
-            text = f"{done} / {total} 段已交回 · {len(failed)} 段失败"
-        elif running:
-            text = f"{done} / {total} 段已交回 · {running} 段正在算"
+        done, running = int(counts.get("done", 0)), int(counts.get("running", 0))
+        text = f"任务 {done} / {total} 个已完成"
+        if running:
+            text += f" · {running} 个正在算"
         else:
-            text = f"{done} / {total} 段已交回 · 等从机来领"
+            text += " · 等从机来领"
+        if failed:
+            text += f" · {len(failed)} 个失败"
         # 「交回」是收到文件，「装回」才是进了作品。两者分开说：只报交回时，
         # 用户会去作品里找那一段，找不到就以为没收上来。
-        text += f" · 已装回作品 {adopted} 段"
+        text += f" · 装回作品 {adopted} 段"
         if skipped:
             text += f"（{skipped} 段未采用）"
         self.dispatch_label.setText(text)
-        # 每批几条放提示里，不挤进行内：这一行已经带了「已交回 / 已装回 / 未采用」，
+        # 每批几条放提示里，不挤进行内：这一行已经带了「任务 / 装回 / 未采用」，
         # 再接一句长话在 804 px 的面板里会被折到折叠线以下。
         self.dispatch_label.setToolTip(
             "音频已写进作品，暂存副本在 " + str(snapshot.get("inbox") or "")
             + f"。每个任务 {snapshot.get('chunk') or 1} 条文本（主电脑 config.json 的 dispatch.chunk）。")
+
+    def _render_local_worker(self, snapshot):
+        """本机工人那一行：勾着不等于正在干活，出错更要说出来。"""
+        worker = snapshot.get("local_worker") or {}
+        if not isinstance(worker, dict):
+            self.local_note.hide()
+            return
+        finished = int(worker.get("finished") or 0)
+        failed = int(worker.get("failed") or 0)
+        current = str(worker.get("current") or "")
+        error = str(worker.get("error") or "")
+        if snapshot.get("master_worker") is False:
+            text = "本机工人已关闭：本机不从池子认领，只跑自己的作品。"
+        elif current:
+            text = f"本机工人正在算一单 · 已完成 {finished} 单"
+        elif error:
+            text = f"本机工人上次出错：{error}"
+        else:
+            text = f"本机工人空闲 · 已完成 {finished} 单"
+        if failed:
+            text += f" · {failed} 单失败"
+        self.local_note.setText(text)
+        self.local_note.setToolTip(
+            "本机工人以「本机」身份从同一个池子认领任务：你在这台电脑上生成时它会自动让路，"
+            "主端撤回任务时它会立刻停手。")
+        self.local_note.show()
 
     def _metrics_line(self, peer) -> str:
         """一台设备的 CPU/GPU/内存 那一行。缺数据要说清为什么，不要留空。"""

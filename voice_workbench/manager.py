@@ -83,11 +83,17 @@ class Manager(BatchExecution, InferenceTelemetry):
         # 对外批量任务直接清掉；用户作品只撤派活，不动作品数据，片段仍可在
         # 界面里重新派发/继续生成。
         self.handoff.hub.on_discard = self._discard_old_jobs
+        # 回执作废（任务换了 epoch / 被取消）时，把那一小段还给本地队列。
+        # 不还的话，它停在「派活暂停」上：本地队列不取、池子也不再派。
+        self.handoff.hub.on_release = self.resume_items
         self._discard_old_jobs(self.handoff.hub.discard_restored())
         # 没进过派活池、但还挂在本地队列里的隐藏批量任务也属于上一次会话：
         # 没有调用方等结果了，启动时一并清掉，避免本地工人/批量后端又捡起来。
         for job_id in self.store.hidden_job_ids(active_only=True):
             self._discard_old_jobs([job_id])
+        # 全库兜底：以前几轮丢弃留下的「派活暂停」片段（池子里早已没有任务）
+        # 在这里一次性还给本地队列，不必等用户手动清空任务池。
+        self.reconcile_paused()
         # 旧会话清理完再启动回填队列：否则启动瞬间会把上一次已经丢弃的
         # 隐藏任务音频又装回作品。
         self.handoff.hub.start_returner()
@@ -239,11 +245,16 @@ class Manager(BatchExecution, InferenceTelemetry):
         """任务池丢弃旧会话后，清理对应 job。
 
         隐藏批量任务（外部程序提交）已经没有调用方等结果，直接删掉记录，
-        避免以后 resume 时又被本地队列捡起来；用户作品不动数据，片段保持
-        暂停，等用户自己决定重新派发还是继续。
+        避免以后 resume 时又被本地队列捡起来；用户作品不动数据，但**必须把
+        因派活而暂停的片段还给本地队列**——任务已经丢了，片段如果继续
+        `queue_paused=1`，本地不取、池子也不再派，谁都不会再算它。真实账本
+        里这样卡住过 5000 多段，只能等用户手动清空任务池。
+
+        归还只动 `pause_reason='dispatch'` 的行：用户自己按的暂停不动。
         """
+        hub = getattr(getattr(self, "handoff", None), "hub", None)
+        released = 0
         for job_id in job_ids or []:
-            hub = getattr(self.handoff, "hub", None)
             if hub is not None and any(
                     str(task.get("job") or "") == str(job_id)
                     and task.get("state") in ("queued", "running")
@@ -251,8 +262,42 @@ class Manager(BatchExecution, InferenceTelemetry):
                 # 同一个 job 还有当前会话的任务在跑/排队：不能把整个 job 删掉。
                 continue
             job = self.store.get(job_id)
-            if job is not None and job.get("dispatch_hidden"):
+            if job is None:
+                continue
+            if job.get("dispatch_hidden"):
                 self.store.purge_hidden(job_id)
+                continue
+            released += self.store.release_orphan_pauses(
+                hub.dispatched_items() if hub is not None else None, jobs=[job_id])
+        if released:
+            print(f"[dispatch] {released} 段因派活任务丢弃而还给本地队列", flush=True)
+            self.wake.set()
+        return released
+
+    def reconcile_paused(self):
+        """全库兜底：因派活暂停、但池子里没有任务占着的片段，还给本地队列。
+
+        不变式：池子里没有活跃任务 ⇔ 片段不得保持 `queue_paused=1`。启动时
+        与清空任务池后各跑一次，把以前几轮遗留的「卡死片段」收回来。
+        """
+        hub = getattr(getattr(self, "handoff", None), "hub", None)
+        try:
+            released = self.store.release_orphan_pauses(
+                hub.dispatched_items() if hub is not None else None)
+        except Exception as exc:               # noqa: BLE001 - 兜底失败不能拦住启动
+            print(f"[dispatch] 核对派活暂停失败：{exc}", flush=True)
+            return 0
+        if released:
+            print(f"[dispatch] {released} 段重新交给本地队列", flush=True)
+            self.wake.set()
+        return released
+
+    def resume_items(self, job_id, idxs):
+        """把指定片段还给本地队列（回执作废 / 清空池子时用）。"""
+        resumed = self.store.pause_segments(job_id, idxs, paused=False)
+        if resumed:
+            self.wake.set()
+        return resumed
 
     def dispatch_job(self, job_id, priority=0):
         """把一个已存在的作品/批次推进任务池。

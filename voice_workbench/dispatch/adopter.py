@@ -13,7 +13,12 @@
 
 1. 本机正在生成这一段（running）就不采纳——两个结果都在路上时，以本机为准；
 2. 已经有音频（done）就不覆盖——用户可能刚刚手工重生成过；
-3. 登记失败（状态在这一瞬间变了）就把刚写进去的文件撤掉，不留一份没人引用的孤儿。
+3. 登记失败（状态在这一瞬间变了）就放弃本次写入。
+
+落盘顺序是「先认领账本行，再放文件」：`store.adopt` 是唯一能拿到这一段的
+原子操作，拿不到就一个字节都不写。这样两个回填线程/两个进程撞在同一段时，
+输家绝不会碰到赢家刚写好的文件——以前「失败就 unlink」的写法会在竞态下
+把已经采纳的音频删掉，作品里那一段随即变成「有记录、没文件」。
 """
 from __future__ import annotations
 
@@ -69,11 +74,29 @@ class ResultAdopter:
         status = str(segment.get("status") or "")
         if status == "running":
             return self._skip("本机正在生成这一段，以本机结果为准")
-        if status == "done" and segment.get("audio"):
-            return self._skip("这一段已经有音频了，不覆盖")
         text = str(segment.get("text") or "")
         if not text.strip():
             return self._skip("这一段没有文本")
+
+        fingerprint = str(segment.get("fingerprint") or job.get("fingerprint") or "")
+        transient = segment.get("audio_storage") == "temporary"
+        key = hashlib.sha256((fingerprint + "\n" + text).encode("utf-8")).hexdigest()
+        if transient:
+            key = hashlib.sha256(f"{job_id}:{index}:{key}".encode("ascii")).hexdigest()
+        folder = self.manager.workflow_audio.root if transient else self.manager.root / "audio"
+        target = folder / f"{key}.wav"
+
+        if status == "done" and segment.get("audio"):
+            # 同一份内容已经在作品里（上一次采纳写成功、只是账本的 adoption
+            # 标记丢了）：认成「已装回」，不再报「未采用」，也不再写一遍。
+            # 内容不同才是真的重复计算——那个必须跳过，不能覆盖用户的结果。
+            if str(segment.get("audio")) == target.name and self._same_bytes(target, source):
+                with self.lock:
+                    self.adopted += 1
+                return {"adopted": True, "changes_work": False, "reason": "already-in-place",
+                        "audio": target.name}
+            return self._skip("这一段已经有音频了，不覆盖")
+
         item = next((entry for entry in (task.get("items") or [])
                      if int(entry.get("idx", -1)) == index), None)
         stored = str((item or {}).get("spec") or "")
@@ -84,29 +107,26 @@ class ResultAdopter:
             if current != stored:
                 return self._skip("这一段已经按新的文本/音色/参数重新生成过，旧结果作废")
 
-        fingerprint = str(segment.get("fingerprint") or job.get("fingerprint") or "")
-        transient = segment.get("audio_storage") == "temporary"
-        key = hashlib.sha256((fingerprint + "\n" + text).encode("utf-8")).hexdigest()
-        if transient:
-            key = hashlib.sha256(f"{job_id}:{index}:{key}".encode("ascii")).hexdigest()
-        folder = self.manager.workflow_audio.root if transient else self.manager.root / "audio"
-        target = folder / f"{key}.wav"
-        partial = folder / f"{key}.wav.part"
-        existed = target.exists()
+        partial = folder / f".{key}.{os.getpid()}.{time.time_ns()}.part"
+        with self.lock:
+            try:
+                shutil.copyfile(source, partial)
+                details = validate_wave(partial)
+            except Exception as exc:           # noqa: BLE001 - 坏文件不能进作品
+                partial.unlink(missing_ok=True)
+                return self._skip(f"回传的音频读不出来：{exc.__class__.__name__}")
+            # 先认领这一行：拿不到就一个字节都不写到 target，输家绝不误删赢家。
+            if not store.adopt(job_id, index, audio=target.name, duration=details.get("duration")):
+                partial.unlink(missing_ok=True)
+                return self._skip("这一段的状态刚刚变了，保留已有结果")
+            # 认领成功再把文件放到最终位置。移动失败要把账本退回排队，否则
+            # 作品里会留下一条「done 但文件不存在」的记录，比缺一段更难查。
+            try:
+                os.replace(partial, target)
+            except OSError as exc:
+                store.unadopt(job_id, index, target.name, reason=f"音频落地失败：{exc}")
+                return self._skip(f"音频落地失败：{exc}")
 
-        # 先落 .part 再 rename：界面和导出随时可能来读这个文件名，不能看到半个 wav。
-        try:
-            shutil.copyfile(source, partial)
-            details = validate_wave(partial)
-            os.replace(partial, target)
-        finally:
-            partial.unlink(missing_ok=True)
-
-        if not store.adopt(job_id, index, audio=target.name, duration=details.get("duration")):
-            # 这一瞬间状态变了（别的路径刚生成完），撤掉自己写的文件。
-            if not existed:
-                target.unlink(missing_ok=True)
-            return self._skip("这一段的状态刚刚变了，保留已有结果")
         if not transient:
             # 进缓存：之后本机重算同一段会直接命中，不必再算一遍。
             store.cache_put(key, target, file_digest(str(target)))
@@ -114,7 +134,17 @@ class ResultAdopter:
         with self.lock:
             self.adopted += 1
         self._note(f"第 {index} 段已装回作品「{job.get('display_title') or job.get('title') or ''}」")
-        return {"adopted": True, "reason": "", "audio": target.name}
+        return {"adopted": True, "changes_work": True, "reason": "", "audio": target.name}
+
+    @staticmethod
+    def _same_bytes(left: Path, right: Path) -> bool:
+        """两个 wav 是否逐字节相同。大小不同直接否，省一次读盘。"""
+        try:
+            if left.stat().st_size != right.stat().st_size:
+                return False
+            return file_digest(str(left)) == file_digest(str(right))
+        except OSError:
+            return False
 
     # -- 记账 --------------------------------------------------------------
     def _skip(self, reason: str) -> dict:

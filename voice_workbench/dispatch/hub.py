@@ -51,6 +51,9 @@ from .store import DispatchStore
 # 从机多久没来认领就算走了。v3 的心跳是 2 秒一次，30 秒足够容忍一次卡顿或
 # 一次网络抖动，又不至于让关掉窗口的那台在界面上挂一整天。
 PEER_TTL = 30.0
+# 本机工人在池子里的固定身份。它不是「一台连上来的从机」：不占会话代数、
+# 不参与「有没有从机在线」的判定，也不会因为忙几十秒没上报就被当成离线清掉。
+MASTER_LOCAL = "master-local"
 # 单条回传的上限。一段 3 秒的 wav 约 1.5 MB，64 MB 已经宽到不可能误伤。
 MAX_ITEM_BYTES = 64 * 1024 * 1024
 
@@ -89,6 +92,10 @@ class MasterHub:
         # 丢弃整批任务后，由主端清理这些 job 的本地队列（隐藏批量任务直接
         # 删掉；用户作品只撤派活、保留作品数据）。
         self.on_discard = None
+        # 回执作废时把那一小段还给本地队列：任务因为「换 epoch / 已取消」
+        # 被丢掉时，音频不能装回作品，但片段如果继续停在「派活暂停」，
+        # 本地不取、池子也不再派——谁都不会再算它。由 Manager 注入。
+        self.on_release = None
         # `returned` 是界面读的旧形状，只放 adopted/skipped；v3 的计数单独记，
         # 免得为了多两个数字去改一个已经被界面与测试依赖的契约。
         self.stats = {"adopted": 0, "skipped": 0}
@@ -357,6 +364,24 @@ class MasterHub:
             else:
                 self.commands.pop(slave, None)
             return selected
+
+    def drain_worker_commands(self, slave: str) -> list[dict]:
+        """本机工人取指令：它没有 v3 的 run/epoch 概念，一次把队列取空。
+
+        从机靠 poll 带 `run`/`epoch` 领指令；本机工人走 v2（claim/report），
+        从不 poll——`_drain_commands` 要求非空 run，对它永远返回空。结果是
+        硬暂停/撤单/会话丢弃发给 `master-local` 的取消指令**永远不会被消费**：
+        池子已经把任务收回去了，本机还在把整批算完。
+
+        命令按任务号匹配，所以一次全取不会误伤：工人同一时刻只跑一单，
+        取到不属于当前任务的命令本来就该丢（那条任务已经不在它手上了）。
+        """
+        slave = str(slave or "")
+        with self.lock:
+            pending = self.commands.pop(slave, None) or []
+            now = self.clock()
+            return [dict(item) for item in pending
+                    if now - float(item.get("created") or now) <= 300.0]
 
     def pause(self, hard: bool = False) -> int:
         """暂停整个池子：不再发新活；hard 时把在跑的批放回队列。"""
@@ -757,9 +782,17 @@ class MasterHub:
             peer["metrics_at"] = self.clock()
 
     def _online_peer_exists(self) -> bool:
-        """当前是否还有活着的从机。调用方已持锁。"""
+        """当前是否还有活着的**从机**。调用方已持锁。
+
+        本机工人（`master-local`）不算：它本来就在这台机器上，把它算进来会
+        让「从机全掉线」永远判不出来；反过来，它忙几十秒没上报时又会让这个
+        判定瞬间变成 false，触发整批会话丢弃——这正是「算完就丢、再算一遍」
+        的一个来源。
+        """
         now = self.clock()
         return any(peer.get("online") and not peer.get("revoked")
+                   and str(peer.get("id") or "") != MASTER_LOCAL
+                   and not peer.get("local")
                    and now - float(peer.get("seen") or 0) <= PEER_TTL
                    for peer in self.peers.values())
 
@@ -815,6 +848,8 @@ class MasterHub:
         peer = self.peers.setdefault(slave, {"id": slave, "name": name or slave})
         peer["seen"] = self.clock()
         peer["online"] = True
+        if slave == MASTER_LOCAL:
+            peer["local"] = True        # 会话判定与僵尸清理都据此放过它
         if name:
             peer["name"] = name
         if voices is not None:
@@ -1458,6 +1493,10 @@ class MasterHub:
                     # 不能再装回作品，否则用户会看到上一轮的声音。
                     if (task is None or int(task.get("epoch") or 0) != epoch
                             or task.get("state") in (p.CANCELLED, p.FAILED)):
+                        # 不能装回是一件事，让这一段永远卡在「派活暂停」
+                        # 是另一件事：池子里已经没人认领它，还给本地队列。
+                        if task is not None:
+                            self._release_item(task, index, task.get("error") or "任务已失效")
                         continue
                     snapshot = dict(task)
                 self._return(snapshot, index, path)
@@ -1468,34 +1507,102 @@ class MasterHub:
                 with self.lock:
                     self._return_pending = max(0, self._return_pending - 1)
 
+    def _release_item(self, task: dict, index, reason: str = "") -> bool:
+        """把一段因回执作废而搁浅的片段还给本地队列（池子里确实没人认领时）。"""
+        job = str(task.get("job") or "")
+        if not job:
+            return False
+        try:
+            idx = int(index)
+        except (TypeError, ValueError):
+            return False
+        if self._covered_index(job, idx):
+            return False            # 已经有新任务接住这一段，交给它
+        release = getattr(self, "on_release", None)
+        if release is None:
+            return False
+        try:
+            done = bool(release(job, [idx]))
+        except Exception as exc:                     # noqa: BLE001 - 释放失败不能拖垮回填
+            self.note(f"第 {idx} 段还给本地队列失败：{exc}", "warn")
+            return False
+        if done:
+            self.note(f"任务 {task.get('id')} 的第 {idx} 段回执已作废"
+                      f"（{reason or '任务已失效'}），已还给本地队列", "warn")
+        return done
+
+    def _covered_index(self, job: str, index: int) -> bool:
+        with self.lock:
+            for task in self.tasks.values():
+                if task["state"] not in (p.QUEUED, p.RUNNING):
+                    continue
+                if str(task.get("job") or "") != job:
+                    continue
+                if any(item.get("idx") is not None and int(item["idx"]) == index
+                       for item in task.get("items") or []):
+                    return True
+        return False
+
     def _return(self, task: dict, index: int, path: Path) -> dict:
-        """交给主端注入的回填器。它自己出错也不能让从机以为没交上（否则会重传）。"""
+        """交给主端注入的回填器。它自己出错也不能让从机以为没交上（否则会重传）。
+
+        幂等：同一份音频（回执里的 sha256 与这次的文件一致）已经采纳过就直接
+        返回。重启后的 `_resume_returns`、两个回填线程、同一包的重复上传都会
+        走到这里；以前每走一次都调一次回填器，第二次把账本里的「已装回」
+        改写成「未采用」，竞态下还会删掉已经采纳的文件。
+        """
         if self.on_result is None:
             return {"adopted": False, "reason": "no-returner"}
+        with self.lock:
+            fresh = self.tasks.get(str(task.get("id") or "")) or task
+            item = next((entry for entry in (fresh.get("items") or [])
+                         if int(entry.get("idx", -1)) == int(index)), None)
+            receipt = (fresh.get("received") or {}).get(item.get("id")) if item else None
+            if receipt is not None and receipt.get("adoption") == "adopted":
+                known = str(receipt.get("sha256") or "")
+                if known and self._file_digest(Path(path)) == known:
+                    return {"adopted": True, "reason": "already-adopted", "duplicate": True}
+            snapshot = dict(fresh)
         try:
-            answer = self.on_result(dict(task), int(index), Path(path)) or {}
+            answer = self.on_result(snapshot, int(index), Path(path)) or {}
         except Exception as exc:                     # noqa: BLE001 - 回填失败不该丢音频
             answer = {"adopted": False, "reason": f"{exc.__class__.__name__}: {exc}"}
         with self.lock:
-            key = "adopted" if answer.get("adopted") else "skipped"
-            self.stats[key] = self.stats.get(key, 0) + 1
-            task = self.tasks.get(str(task.get("id") or "")) or task
+            task = self.tasks.get(str(snapshot.get("id") or "")) or snapshot
             item = next((entry for entry in (task.get("items") or [])
                          if int(entry.get("idx", -1)) == int(index)), None)
             receipt = (task.get("received") or {}).get(item.get("id")) if item else None
+            previous = (receipt or {}).get("adoption")
+            # 「已装回」不能被一次重复/迟到的回执降级成「未采用」。
+            adopted = bool(answer.get("adopted")) or previous == "adopted"
+            counted = bool(answer.get("changes_work", bool(answer.get("adopted"))))
             if receipt is not None:
-                # 让重启后的 `_resume_returns` 知道这一条已经处理过；
-                # 同时保留原因，界面上能看到为什么没装回。
-                receipt["adoption"] = "adopted" if answer.get("adopted") else "skipped"
-                if not answer.get("adopted"):
+                if adopted:
+                    receipt["adoption"] = "adopted"
+                    receipt.pop("adopt_reason", None)
+                else:
+                    receipt["adoption"] = "skipped"
                     receipt["adopt_reason"] = str(answer.get("reason") or "")[:500]
-            if answer.get("adopted"):
+            if adopted and counted:
                 task["adopted_count"] = int(task.get("adopted_count") or 0) + 1
-            else:
+                self.stats["adopted"] = self.stats.get("adopted", 0) + 1
+            elif not adopted:
                 task["skipped_count"] = int(task.get("skipped_count") or 0) + 1
+                self.stats["skipped"] = self.stats.get("skipped", 0) + 1
                 self.note(f"第 {index} 段没有装回作品：{answer.get('reason') or '未知原因'}", "warn")
             self._save(task)
-        return answer
+        return {**answer, "adopted": adopted}
+
+    @staticmethod
+    def _file_digest(path: Path) -> str:
+        try:
+            digest = hashlib.sha256()
+            with open(path, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            return digest.hexdigest()
+        except OSError:
+            return ""
 
     # -- 对外快照 ----------------------------------------------------------
     def snapshot(self) -> dict:
@@ -1622,6 +1729,29 @@ class MasterHub:
                 except Exception:             # noqa: BLE001 - 清理失败不能拦住断开连接
                     pass
         return sorted(jobs)
+
+    def reset(self):
+        """用户点的「清空池子」：撤下没算完的活，并把任务记录一起清掉。
+
+        与 `clear(discard_queued=True)` 的区别：那个服务于「断开连接 / 换会话」，
+        记录留着回溯与统计；这一条是用户主动收尾，池子和界面都该回到空状态。
+        先撤下在跑的活并通知本地队列（`on_discard` 放开派活暂停），否则删掉
+        任务记录之后，那些片段会永远停在「本地不取、池子也没有」的状态。
+        """
+        jobs = self.clear(discard_queued=True)
+        with self.lock:
+            if self.store.enabled:
+                for ident in list(self.tasks):
+                    self.store.delete_task(ident)
+            self.tasks.clear()
+            self.order.clear()
+            self._written.clear()
+            self._restored_ids.clear()
+            self.stats = {"adopted": 0, "skipped": 0}
+            self.counters = {"received": 0, "duplicate": 0}
+            self.events.clear()
+            self.note("任务池已清空")
+        return jobs
 
 
 __all__ = ["MasterHub"]

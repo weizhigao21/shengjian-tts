@@ -136,9 +136,13 @@ def dispatch_clear(request: Request):
     m = manager(request)
     # 清空前抓快照：清了就不知道哪些片段曾被池子占着（它们被暂停了本地取活）。
     mapping = m.handoff.hub.dispatched_items()
-    m.handoff.hub.clear()
+    m.handoff.hub.reset()
     resumed = m.resume_dispatched(mapping)
-    return {"dispatch": m.handoff.hub.snapshot(), "resumed": resumed}
+    # 快照外的漏网片段（历史遗留、清空前就已被取消的任务）也一并放开：
+    # 池子已空，任何「派活暂停」都没有存在理由。
+    released = m.reconcile_paused()
+    return {"dispatch": m.handoff.hub.snapshot(), "resumed": resumed,
+            "released": released}
 
 
 # -- 自测 -------------------------------------------------------------------
