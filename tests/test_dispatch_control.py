@@ -159,6 +159,24 @@ def test_hidden_batches_rotate_after_a_batch_is_served(tmp_path):
     assert job["id"] == small, "大请求服务过一批后应轮转到小请求"
 
 
+def test_visible_and_hidden_jobs_round_robin_after_one_batch(tmp_path):
+    """可见的长工作流不能把刚领的本机派活单压住几分钟。"""
+    store = Store(tmp_path)
+    voice = {"id": "voice-1", "language": "zh"}
+    visible = store.create("可见长任务", voice, "fp-1",
+                           [{"text": f"可见{i}"} for i in range(16)], record_only=True)
+    hidden = store.create("本机派活", voice, "fp-1", [{"text": "派活"}],
+                          dispatch_hidden=True)
+    store.db.execute("UPDATE jobs SET created=created-10 WHERE id=?", (visible,))
+
+    job, first = store.next()
+    assert job["id"] == visible
+    store.claim_batch(job, first, lambda item: True, limit=8, max_chars=10000, minimum=2)
+
+    job, first = store.next()
+    assert job["id"] == hidden, "可见任务服务过一批后必须轮到派活单"
+
+
 def test_batch_pause_does_not_freeze_user_works(tmp_path):
     """对外批量暂停只动 hidden job；用户作品不能被顺手冻住。"""
     store = Store(tmp_path)

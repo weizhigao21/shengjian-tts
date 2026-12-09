@@ -378,8 +378,7 @@ class Store:
             row = self.db.execute("""SELECT s.job_id,s.idx FROM segments s JOIN jobs j ON j.id=s.job_id
                 WHERE s.status='queued' AND s.queue_paused=0 AND j.deleted=0 AND j.status IN ('queued','running')
                 AND (? IS NULL OR s.job_id=?)
-                ORDER BY CASE WHEN j.dispatch_hidden=1 THEN COALESCE(j.last_dispatched,j.created)
-                              ELSE j.created END, s.idx LIMIT 1""", (job_id, job_id)).fetchone()
+                ORDER BY COALESCE(j.last_dispatched,j.created), s.idx LIMIT 1""", (job_id, job_id)).fetchone()
             if row is None:
                 return None
             job = dict(self.db.execute("SELECT * FROM jobs WHERE id=?", (row[0],)).fetchone())
@@ -392,10 +391,10 @@ class Store:
             now = time.time()
             self.db.execute("UPDATE segments SET status='running',attempts=attempts+1,error=NULL,generation_seconds=NULL,inference=NULL WHERE job_id=? AND idx=?", tuple(row))
             self.db.execute("UPDATE jobs SET status='running',updated=? WHERE id=?", (now, row[0]))
-            if job.get("dispatch_hidden"):
-                # 对外批量请求按「最近一次被服务」轮转，避免一个 1000 条的
-                # 请求把后面几个小请求饿死。
-                self.db.execute("UPDATE jobs SET last_dispatched=? WHERE id=?", (now, row[0]))
+            # Round-robin every work, not only hidden batches. A long visible
+            # workflow job (150 segments) must not keep a freshly claimed
+            # dispatch task queued for minutes.
+            self.db.execute("UPDATE jobs SET last_dispatched=? WHERE id=?", (now, row[0]))
             job["status"] = item["status"] = "running"
             item["attempts"] += 1
             item["error"] = None
