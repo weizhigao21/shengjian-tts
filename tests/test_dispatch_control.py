@@ -123,6 +123,24 @@ def test_manager_pause_wires_hub_and_local_queue(tmp_path):
     assert paused == [1, 0], "idx 1 还在池子里，恢复后本机仍要跳过它"
 
 
+def test_hidden_batch_claims_across_requests(tmp_path):
+    """两个外部 batch 请求可以合成一次 GPU batch，结果仍回各自 job。"""
+    store = Store(tmp_path)
+    voice = {"id": "voice-1", "language": "zh"}
+    first_job = store.create("批量 A", voice, "fp-1", [{"text": "一"}, {"text": "二"}],
+                             dispatch_hidden=True)
+    second_job = store.create("批量 B", voice, "fp-1", [{"text": "三"}, {"text": "四"}],
+                              dispatch_hidden=True)
+
+    job, first = store.next(job_id=first_job)
+    selected = store.claim_batch(job, first, lambda item: True, limit=4, max_chars=1000, minimum=2)
+
+    assert {item["job_id"] for item in selected} == {first_job, second_job}
+    assert len(selected) == 4
+    assert all(item["status"] == "running" for item in selected)
+    assert all(row["status"] == "running" for row in store.get(second_job)["segments"])
+
+
 def test_agent_stop_cancels_the_local_job_it_left_running(tmp_path):
     """从机窗口点停止：轮询线程退出还不够，已提交到本机 Manager 的 job 也要停。"""
     from voice_workbench.dispatch.agent import Agent

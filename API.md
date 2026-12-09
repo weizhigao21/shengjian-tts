@@ -130,7 +130,7 @@ POST /inference/control
 
 `action` 支持 `pause`、`resume`、`drain`、`abort`。`pause` 默认 hard，`hard=false` 让当前批跑完；`drain` 用 `{"action":"drain","enabled":true}` 停止接收新批次，已提交的继续跑，`enabled=false` 恢复；`abort` 取消所有排队/运行中的批量任务。`GET /inference/control` 返回 `paused`、`draining` 和 `active_batches`。
 
-这些任务带 `dispatch_hidden`，不会出现在“最近作品”或音频库；如果开启了 `dispatch.auto` 且连接开着，提交后会直接进入任务池，否则留在本机队列。任务结束后音频仍按内容寻址写入缓存，重复文本可直接命中。
+这些任务带 `dispatch_hidden`，不会出现在“最近作品”或音频库；如果开启了 `dispatch.auto` 且连接开着，提交后会直接进入任务池，否则留在本机队列。同一音色/参数的相邻 batch 请求会在队列里跨 job 合成一次 GPU batch，每个请求仍保留自己的 `batch_id`、进度和暂停/取消控制。任务结束后音频仍按内容寻址写入缓存，重复文本可直接命中。
 
 ## 高级参数预设
 

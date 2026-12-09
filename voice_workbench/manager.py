@@ -188,7 +188,8 @@ class Manager(BatchExecution, InferenceTelemetry):
     def _interrupt_active(self, job_id, generation=None):
         """停掉本机正在跑的匹配批次；调用方持有 self.lock。"""
         for slot, active in (getattr(self, "active", None) or {}).items():
-            if active["job_id"] == job_id and (generation is None or active["generation"] == generation):
+            jobs = active.get("jobs") or {active["job_id"]}
+            if job_id in jobs and (generation is None or active["generation"] == generation):
                 active["cancelled"].set()
                 if active.get("batch"):
                     self.batch.process.interrupt()
@@ -483,6 +484,7 @@ class Manager(BatchExecution, InferenceTelemetry):
                                 if batch:
                                     cancelled = threading.Event()
                                     self.active[0] = {"job_id": job["id"], "index": item["idx"],
+                                        "jobs": sorted({str(i.get("job_id") or job["id"]) for i in batch}),
                                         "generation": item["generation"], "capacity": 1, "cancelled": cancelled,
                                         "batch": True, "indices": [i["idx"] for i in batch]}
                                     self.current = (job["id"], item["idx"])

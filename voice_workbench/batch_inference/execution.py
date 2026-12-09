@@ -13,8 +13,14 @@ from .policy import LANGUAGES, PARAMETERS, model_signature, options, token_budge
 
 
 class BatchExecution:
+    @staticmethod
+    def _item_job(job, item):
+        # 跨请求合批时 items 来自不同 job；结果必须回到各自的作品/批次。
+        return str(item.get("job_id") or job["id"])
+
     def _execute_batch(self, slot, job, items, cancelled):
-        paths = [self.root / 'temporary' / f"{job['id']}-{item['idx']}-batch.wav" for item in items]
+        paths = [self.root / 'temporary' / f"{self._item_job(job, item)}-{item['idx']}-batch.wav"
+                 for item in items]
         try:
             for item in items:
                 if voice_fingerprint(item["voice"]) != item["fingerprint"]:
@@ -30,7 +36,7 @@ class BatchExecution:
                 key = hashlib.sha256(f"qwen-batch-v1:{cohort}:{position}".encode()).hexdigest()
                 transient = item["audio_storage"] == "temporary"
                 if transient or item.get("force_generate"):
-                    key = hashlib.sha256(f"take:{job['id']}:{item['idx']}:{key}".encode()).hexdigest()
+                    key = hashlib.sha256(f"take:{self._item_job(job, item)}:{item['idx']}:{key}".encode()).hexdigest()
                 output = (self.workflow_audio.root if transient else self.root / 'audio') / (key + '.wav')
                 record = None if transient or item.get("force_generate") else self.store.cache_get(key)
                 valid = False
@@ -114,7 +120,7 @@ class BatchExecution:
                         if item['audio_storage'] != 'temporary':
                             self.store.cache_put(key, output, file_digest(str(output)))
                     details = validate_wave(output)
-                    self.store.finish(job['id'], item['idx'], audio=output.name, cached=all(cached),
+                    self.store.finish(self._item_job(job, item), item['idx'], audio=output.name, cached=all(cached),
                         duration=details['duration'], generation_seconds=elapsed, inference=metadata)
                 # Only real inference proves the pressure is gone; a fully cached
                 # batch never touched the GPU and must not restore the size.
@@ -145,7 +151,7 @@ class BatchExecution:
                         self.batch.fallback(job, items[0], error['message'])
                         self.execution_finished(slot, 'fallback', inference={'fallback_reason': error['message']})
                     for item in items:
-                        self.store.requeue(job['id'], item['idx'])
+                        self.store.requeue(self._item_job(job, item), item['idx'])
         finally:
             for path in paths:
                 try:
@@ -159,7 +165,7 @@ class BatchExecution:
                     # 能继续。真正取消时 store.cancel 已把行改成 cancelled，
                     # requeue 只认 running，不会把取消的任务复活。
                     for item in items:
-                        self.store.requeue(job['id'], item['idx'])
+                        self.store.requeue(self._item_job(job, item), item['idx'])
                     self.execution_finished(slot, 'cancelled')
                 self.active.pop(slot, None)
                 self.current = next(((a['job_id'], a['index']) for a in self.active.values()), None)

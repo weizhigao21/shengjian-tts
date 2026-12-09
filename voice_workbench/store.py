@@ -358,20 +358,46 @@ class Store:
             return job, item
 
     def claim_batch(self, job, first, compatible, limit, max_chars, minimum=2):
-        """Atomically reserve compatible rows from this generation, with bounded lookahead."""
+        """Atomically reserve compatible rows from this generation, with bounded lookahead.
+
+        对外批量任务（`dispatch_hidden`）允许跨 job 合批：每个 API 请求仍是一
+        个独立 job，但同一音色/参数的相邻请求可以装进同一次 GPU batch，避
+        免 3 条、5 条的小请求各起一次模型。用户作品仍只在本 job 内合批。
+        """
         with self.lock, self.db:
             selected, chars = [first], len(first["text"])
-            rows = self.db.execute("""SELECT * FROM segments WHERE job_id=? AND generation=? AND status='queued' AND queue_paused=0
-                ORDER BY idx LIMIT 64""", (job["id"], first["generation"])).fetchall()
-            candidates = []
-            for row in rows:
-                item = dict(row)
-                item["voice"] = json.loads(item["voice"]) if item["voice"] else job["voice"]
-                item["fingerprint"] = item["fingerprint"] or job["fingerprint"]
-                if chars + len(item["text"]) > max_chars or not compatible(item):
-                    continue
-                item["provenance"] = json.loads(item["provenance"]) if item["provenance"] else None
-                candidates.append(item)
+            if job.get("dispatch_hidden"):
+                rows = self.db.execute("""SELECT s.*,j.voice AS job_voice,j.fingerprint AS job_fingerprint
+                    FROM segments s JOIN jobs j ON j.id=s.job_id
+                    WHERE s.status='queued' AND s.queue_paused=0 AND s.audio_deleted=0
+                    AND s.generation=? AND j.dispatch_hidden=1 AND j.deleted=0
+                    AND j.status IN ('queued','running')
+                    ORDER BY j.created,s.idx LIMIT 64""", (first["generation"],)).fetchall()
+                candidates = []
+                for row in rows:
+                    item = dict(row)
+                    item["voice"] = (json.loads(item["voice"]) if item["voice"]
+                                     else json.loads(item.pop("job_voice") or "{}"))
+                    item["fingerprint"] = item["fingerprint"] or item.pop("job_fingerprint")
+                    item.pop("job_voice", None)
+                    item.pop("job_fingerprint", None)
+                    if (item["fingerprint"] != first["fingerprint"]
+                            or chars + len(item["text"]) > max_chars or not compatible(item)):
+                        continue
+                    item["provenance"] = json.loads(item["provenance"]) if item["provenance"] else None
+                    candidates.append(item)
+            else:
+                rows = self.db.execute("""SELECT * FROM segments WHERE job_id=? AND generation=? AND status='queued' AND queue_paused=0
+                    ORDER BY idx LIMIT 64""", (job["id"], first["generation"])).fetchall()
+                candidates = []
+                for row in rows:
+                    item = dict(row)
+                    item["voice"] = json.loads(item["voice"]) if item["voice"] else job["voice"]
+                    item["fingerprint"] = item["fingerprint"] or job["fingerprint"]
+                    if chars + len(item["text"]) > max_chars or not compatible(item):
+                        continue
+                    item["provenance"] = json.loads(item["provenance"]) if item["provenance"] else None
+                    candidates.append(item)
             # Every row decodes until the longest one emits its end token -- the
             # SDK trims the surplus frames only afterwards -- so a batch mixing a
             # 20-character line with a 3-character one pays for the whole
@@ -391,7 +417,8 @@ class Store:
                 return []
             for item in selected[1:]:
                 self.db.execute("""UPDATE segments SET status='running',attempts=attempts+1,error=NULL,
-                    generation_seconds=NULL,inference=NULL WHERE job_id=? AND idx=? AND status='queued'""", (job["id"], item["idx"]))
+                    generation_seconds=NULL,inference=NULL WHERE job_id=? AND idx=? AND status='queued'""",
+                    (item.get("job_id") or job["id"], item["idx"]))
                 item.update(status="running", attempts=item["attempts"]+1, error=None)
             return selected
 
