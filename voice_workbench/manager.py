@@ -79,6 +79,15 @@ class Manager(BatchExecution, InferenceTelemetry):
         from .dispatch.adopter import ResultAdopter
         self.result_adopter = ResultAdopter(self)
         self.handoff.hub.on_result = self.result_adopter.adopt
+        # 上一次进程留下的排队任务不再自动派：调用方已经走了，结果没人接。
+        # 对外批量任务直接清掉；用户作品只撤派活，不动作品数据，片段仍可在
+        # 界面里重新派发/继续生成。
+        self.handoff.hub.on_discard = self._discard_old_jobs
+        self._discard_old_jobs(self.handoff.hub.discard_restored())
+        # 没进过派活池、但还挂在本地队列里的隐藏批量任务也属于上一次会话：
+        # 没有调用方等结果了，启动时一并清掉，避免本地工人/批量后端又捡起来。
+        for job_id in self.store.hidden_job_ids(active_only=True):
+            self._discard_old_jobs([job_id])
         self.runtime_report = RuntimeReport(self)
         # 自测：在同一台机器上把「入池 → 领活 → 批量推理 → 回传」跑一遍真活。
         # 它是唯一能在交付前回答「这台机器到底能不能扛 50 条」的东西。
@@ -222,6 +231,25 @@ class Manager(BatchExecution, InferenceTelemetry):
                 keep = hub.dispatched_items().get(str(job_id), [])
             self.store.pause_generation(job_id, generation, paused, keep_paused=keep)
             self.wake.set()
+
+    def _discard_old_jobs(self, job_ids):
+        """任务池丢弃旧会话后，清理对应 job。
+
+        隐藏批量任务（外部程序提交）已经没有调用方等结果，直接删掉记录，
+        避免以后 resume 时又被本地队列捡起来；用户作品不动数据，片段保持
+        暂停，等用户自己决定重新派发还是继续。
+        """
+        for job_id in job_ids or []:
+            hub = getattr(self.handoff, "hub", None)
+            if hub is not None and any(
+                    str(task.get("job") or "") == str(job_id)
+                    and task.get("state") in ("queued", "running")
+                    for task in hub.tasks.values()):
+                # 同一个 job 还有当前会话的任务在跑/排队：不能把整个 job 删掉。
+                continue
+            job = self.store.get(job_id)
+            if job is not None and job.get("dispatch_hidden"):
+                self.store.purge_hidden(job_id)
 
     def dispatch_job(self, job_id, priority=0):
         """把一个已存在的作品/批次推进任务池。

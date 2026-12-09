@@ -76,6 +76,9 @@ class MasterHub:
         self.events: deque = deque(maxlen=64)
         # 收回来的音频怎么装回作品，由主端注入（hub 自己只认 data_dir，没有 DB）。
         self.on_result = on_result
+        # 丢弃整批任务后，由主端清理这些 job 的本地队列（隐藏批量任务直接
+        # 删掉；用户作品只撤派活、保留作品数据）。
+        self.on_discard = None
         # `returned` 是界面读的旧形状，只放 adopted/skipped；v3 的计数单独记，
         # 免得为了多两个数字去改一个已经被界面与测试依赖的契约。
         self.stats = {"adopted": 0, "skipped": 0}
@@ -97,11 +100,19 @@ class MasterHub:
         # 否则主端只能从「running」猜有没有人连着，空池子时显示「没有从机」——
         # 而人刚在那台电脑上点了「连接」。
         self.peers: dict[str, dict] = {}
+        # 从机会话代数。池子里的任务记下入池时的代数；所有从机都掉线后，
+        # 新连上来的程序属于新会话，旧代数的排队任务直接丢弃——上一次的
+        # 调用方已经走了，结果没人接，继续算只是白烧 GPU。
+        self.session_seq = 0
         # 对账水位：上次从账本里看到的最大修订号。`_written` 记「这一条我自己
         # 写到第几号」——对账时用它认出自己刚写的那一行，跳过它，免得账本里
         # 较旧的租约盖掉内存里刚续的那个。
         self._rev = 0
         self._written: dict[str, int] = {}
+        # 上次进程留下的任务。排队中的默认不再自动派：上一次连接的调用方
+        # 已经不在了，结果也回不到它手里；继续算只会白烧 GPU。主端启动时
+        # 由 Manager 调 `discard_restored()` 真正丢弃并清理账本。
+        self._restored_ids: set[str] = set()
         self._gc_at = 0.0
         # 账本：重启之后池子与登记都还在。连接参数、建表、损坏兜底都在 store.py，
         # 这里只负责「什么时候写」。
@@ -122,12 +133,57 @@ class MasterHub:
             # 重启前正在跑的：租约还新鲜就留给它续；过期了由 _expire 回收。
             self.tasks[task["id"]] = task
             self.order.append(task["id"])
+            self._restored_ids.add(task["id"])
         for peer in self.store.load_peers():
             # online=False / seen=0：设备表不显示幽灵设备，等它下一次 poll 自己上线。
             # token 必须留着，否则「主端重启」就等于「所有从机被吊销」。
             self.peers[peer["id"]] = peer
         # 水位直接抬到当前最大修订号：启动前发生的事都算「已经看到过」。
         self._rev = self.store.current_rev()
+
+    def discard_restored(self):
+        """丢弃上一次进程留下的排队任务，返回受影响的 job id。
+
+        上一次连接的程序已经走了，它没有能力再取回结果；这些任务如果自动
+        派出去，只会占着 GPU 生成一段没人接收的音频。已在跑且有新鲜租约的
+        任务不在此列（它可能只是想在上次连接里续传）。
+        """
+        now = self.clock()
+        discarded, jobs = 0, set()
+        with self.lock:
+            for ident in list(self._restored_ids):
+                task = self.tasks.get(ident)
+                if task is None:
+                    self._restored_ids.discard(ident)
+                    continue
+                running = task.get("state") == p.RUNNING
+                stale = task.get("state") == p.QUEUED
+                if running:
+                    lease = float(task.get("lease_until") or 0)
+                    stale = not lease or maintenance.expired_at(task, now)
+                if not stale:
+                    self._restored_ids.discard(ident)
+                    continue
+                if running:
+                    self.queue_command(task.get("slave"), "cancel", task["id"],
+                                       task.get("epoch"), "上次连接未完成，已丢弃")
+                task["state"] = p.CANCELLED
+                task["run_state"] = p.ABANDONED
+                task["slave"] = ""
+                task["slave_name"] = ""
+                task["slot"] = ""
+                task["error"] = "上次连接未完成，已丢弃"
+                task["updated"] = now
+                self._save(task)
+                if task.get("job"):
+                    jobs.add(str(task["job"]))
+                discarded += 1
+                self._restored_ids.discard(ident)
+            self.order = [ident for ident in self.order if ident not in self.tasks
+                          or self.tasks[ident]["state"] in (p.QUEUED, p.RUNNING)]
+        if discarded:
+            self.note(f"已丢弃上次连接未完成的 {discarded} 个任务", "warn")
+        return sorted(jobs)
 
     def _save(self, task):
         """任务有任何结构性变化就落盘（状态、epoch、回执、尝试次数、错误）。
@@ -202,6 +258,7 @@ class MasterHub:
     def _reset_for_retry(self, task: dict, now: float):
         """把一条失败任务放回可领状态；已交回的条目保留，只重算缺的。"""
         task["state"] = p.QUEUED
+        task["session"] = int(self.session_seq)
         task["slave"] = ""
         task["slave_name"] = ""
         task["slot"] = ""
@@ -439,6 +496,9 @@ class MasterHub:
             chunk = chunk - 1 if chunk >= 8 else chunk + 1
         with self.lock:
             self._sync()
+            # 有在线从机时，任务属于当前会话；没有时记为 0（手工积压），
+            # 等第一台从机连上来仍可派，不当作上一会话的遗留任务。
+            session = self.session_seq if self._online_peer_exists() else 0
             # 先作废旧版本：同一段换了音色/参数后，旧任务不能继续占着。
             self._supersede(str(job or ""), items)
             for start in range(0, len(items), chunk):
@@ -493,6 +553,7 @@ class MasterHub:
                                    "spec": part["spec"]}
                                   for part in alive],
                         "state": p.QUEUED, "slave": "", "slave_name": "", "attempts": 0,
+                        "session": int(session),
                         "lease_until": 0.0, "done": 0, "progress": 0,
                         "total": len(alive), "error": "",
                         # v3：批次凭据、逐条回执、起止时间。v2 从机看不见它们。
@@ -685,6 +746,60 @@ class MasterHub:
             peer["metrics"] = metrics
             peer["metrics_at"] = self.clock()
 
+    def _online_peer_exists(self) -> bool:
+        """当前是否还有活着的从机。调用方已持锁。"""
+        now = self.clock()
+        return any(peer.get("online") and not peer.get("revoked")
+                   and now - float(peer.get("seen") or 0) <= PEER_TTL
+                   for peer in self.peers.values())
+
+    def _begin_peer_session(self) -> list[str]:
+        """没有在线从机时来了第一台：开新会话，丢掉上一会话的任务。
+
+        返回受影响的 job id，由 `on_discard` 清理本地队列。只在从「没有
+        在线从机」变成「有从机」时递增，不会因为同一台机器正常心跳而误伤。
+        """
+        if self._online_peer_exists():
+            return []
+        self.session_seq += 1
+        return self._discard_sessions_before(self.session_seq)
+
+    def _discard_sessions_before(self, generation: int) -> list[str]:
+        """取消旧会话留下的排队/在跑任务；session=0 的手工积压保留。"""
+        now, jobs, dropped = self.clock(), set(), 0
+        for task in self.tasks.values():
+            session = int(task.get("session") or 0)
+            if not session or session >= generation:
+                continue
+            if task["state"] not in (p.QUEUED, p.RUNNING):
+                continue
+            if task["state"] == p.RUNNING:
+                self.queue_command(task.get("slave"), "cancel", task["id"],
+                                   task.get("epoch"), "上一次连接已结束，任务已丢弃")
+            task["state"] = p.CANCELLED
+            task["run_state"] = p.ABANDONED
+            task["slave"] = ""
+            task["slave_name"] = ""
+            task["slot"] = ""
+            task["lease_until"] = 0.0
+            task["deadline"] = 0.0
+            task["error"] = "上一次连接已结束，任务已丢弃"
+            task["updated"] = now
+            self._save(task)
+            if task.get("job"):
+                jobs.add(str(task["job"]))
+            dropped += 1
+        if dropped:
+            self.order = [ident for ident in self.order if ident not in self.tasks
+                          or self.tasks[ident]["state"] in (p.QUEUED, p.RUNNING)]
+            self.note(f"新连接开始，已丢弃上一次连接未完成的 {dropped} 个任务", "warn")
+            if self.on_discard is not None:
+                try:
+                    self.on_discard(sorted(jobs))
+                except Exception:             # noqa: BLE001 - 清理失败不能拦住新连接
+                    pass
+        return sorted(jobs)
+
     def _peer(self, slave: str, name: str = "", voices=None):
         """取出/建立 peer 记录并刷新存活。调用方已持锁。"""
         peer = self.peers.setdefault(slave, {"id": slave, "name": name or slave})
@@ -746,6 +861,9 @@ class MasterHub:
         for ident in sorted(self.order, key=rank):
             task = self.tasks[ident]
             if task["state"] != p.QUEUED:
+                continue
+            session = int(task.get("session") or 0)
+            if session and session != self.session_seq:
                 continue
             if str(task.get("job") or "") in self.paused_jobs:
                 continue
@@ -970,6 +1088,7 @@ class MasterHub:
         with self.lock:
             self._sync()
             self._expire()
+            self._begin_peer_session()
             now = self.clock()
             peer = self._peer(slave, name, voices)
             peer["protocol"] = int(protocol)
@@ -1340,20 +1459,59 @@ class MasterHub:
                     if (not job or str(task.get("job") or "") == job)
                     and (not state or task.get("state") == state)]
 
-    def clear(self):
-        """交接结束时调用：把在跑的任务放回队列，下次开启继续派。"""
+    def clear(self, discard_queued: bool = False):
+        """交接结束时调用。
+
+        默认把在跑的任务放回队列，下次开启继续派（断线重连、短暂重启仍能
+        续传）。`discard_queued=True` 是明确的「这次会话结束，旧活不要了」：
+        排队和正在跑的都标成取消，交给 `on_discard` 清理本地队列。
+        """
+        discarded, jobs = 0, set()
         with self.lock:
             self.paused = False
             self.paused_jobs.clear()
+            if not discard_queued:
+                self.commands.clear()
+                for task in self.tasks.values():
+                    if task["state"] == p.RUNNING:
+                        task["state"] = p.QUEUED
+                        task["slave"] = ""
+                        task["slave_name"] = ""
+                        task["slot"] = ""
+                        task["lease_until"] = 0.0
+                        self._save(task)
+                return []
+            now = self.clock()
             self.commands.clear()
             for task in self.tasks.values():
+                if task["state"] not in (p.QUEUED, p.RUNNING):
+                    continue
                 if task["state"] == p.RUNNING:
-                    task["state"] = p.QUEUED
-                    task["slave"] = ""
-                    task["slave_name"] = ""
-                    task["slot"] = ""
-                    task["lease_until"] = 0.0
-                    self._save(task)
+                    self.queue_command(task.get("slave"), "cancel", task["id"],
+                                       task.get("epoch"), "连接已结束，旧任务已丢弃")
+                task["state"] = p.CANCELLED
+                task["run_state"] = p.ABANDONED
+                task["slave"] = ""
+                task["slave_name"] = ""
+                task["slot"] = ""
+                task["lease_until"] = 0.0
+                task["deadline"] = 0.0
+                task["error"] = "连接已结束，旧任务已丢弃"
+                task["updated"] = now
+                self._save(task)
+                if task.get("job"):
+                    jobs.add(str(task["job"]))
+                discarded += 1
+            self.order = [ident for ident in self.order if ident not in self.tasks
+                          or self.tasks[ident]["state"] in (p.QUEUED, p.RUNNING)]
+        if discarded:
+            self.note(f"连接结束，已丢弃 {discarded} 个未完成任务", "warn")
+            if self.on_discard is not None:
+                try:
+                    self.on_discard(sorted(jobs))
+                except Exception:             # noqa: BLE001 - 清理失败不能拦住断开连接
+                    pass
+        return sorted(jobs)
 
 
 __all__ = ["MasterHub"]

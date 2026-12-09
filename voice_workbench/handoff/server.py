@@ -737,7 +737,7 @@ class HandoffState:
         if responder is not None:
             responder.stop()
         self.pairs.clear()
-        self.hub.clear()
+        self.hub.clear(discard_queued=True)
         if server is not None:
             server.shutdown()
             server.server_close()

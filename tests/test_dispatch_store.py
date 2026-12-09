@@ -10,9 +10,9 @@ import sqlite3
 from pathlib import Path
 
 from voice_workbench.dispatch import protocol as p
-from voice_workbench.dispatch.hub import MasterHub
+from voice_workbench.dispatch.hub import MasterHub, PEER_TTL
 from voice_workbench.dispatch.store import DispatchStore, DB_NAME
-from test_dispatch import wav_bytes
+from test_dispatch import Clock, wav_bytes
 
 
 def plan(hub, texts=("一", "二"), chunk=1, job="job-1", title="作品"):
@@ -125,6 +125,67 @@ def test_many_terminal_tasks_do_not_pollute_the_fifo_order(tmp_path):
     snapshot = hub.snapshot()
     assert snapshot["counts"][p.DONE] == 300
     assert hub.order == []
+
+
+def test_restored_queued_tasks_are_discarded_instead_of_redispatching(tmp_path):
+    """上一次进程没派完的排队任务，重启后不能自作主张继续烧 GPU。"""
+    first = MasterHub(tmp_path)
+    task_id = plan(first, texts=("上次没派完",), job="old-job")["created"][0]
+    first.store.close()
+
+    second = MasterHub(tmp_path)
+    assert second.tasks[task_id]["state"] == p.QUEUED
+    discarded = second.discard_restored()
+
+    assert discarded == ["old-job"]
+    assert second.tasks[task_id]["state"] == p.CANCELLED
+    assert second.tasks[task_id]["error"] == "上次连接未完成，已丢弃"
+    reply = second.poll("slave-a", "STUDIO", None)
+    assert reply["run"] is None, "旧任务不能重新派出去"
+
+
+def test_restored_running_task_with_a_fresh_lease_is_kept(tmp_path):
+    """正在跑、租约还新鲜的任务允许续传，不要和过期排队任务一起丢。"""
+    first = MasterHub(tmp_path)
+    task_id = plan(first, texts=("正在跑",), job="live-job")["created"][0]
+    run = first.poll("slave-a", "STUDIO", None)["run"]
+    first.start("slave-a", run["id"], run["epoch"])
+    first.store.close()
+
+    second = MasterHub(tmp_path)
+    second.discard_restored()
+
+    assert second.tasks[task_id]["state"] == p.RUNNING
+
+
+def test_new_peer_session_discards_previous_sessions_queued_tasks(tmp_path):
+    """旧程序掉线、新程序连上来：旧排队任务不能塞给新程序白算。"""
+    clock = Clock()
+    hub = MasterHub(tmp_path, clock=clock)
+    dropped = []
+    hub.on_discard = dropped.extend
+    assert hub.poll("old-program", "OLD", None)["run"] is None
+    task_id = plan(hub, texts=("上一会话留下的",), job="old-session-job")["created"][0]
+
+    clock.advance(PEER_TTL + 1)
+    answer = hub.poll("new-program", "NEW", None)
+
+    assert answer["run"] is None
+    assert hub.tasks[task_id]["state"] == p.CANCELLED
+    assert "上一次连接已结束" in hub.tasks[task_id]["error"]
+    assert dropped == ["old-session-job"]
+
+
+def test_clear_can_discard_queued_tasks_at_session_end(tmp_path):
+    """明确断开连接时，排队中的旧任务也不能留给下一次开启。"""
+    hub = MasterHub(tmp_path)
+    task_id = plan(hub, texts=("不要留给下一次",), job="leaving-job")["created"][0]
+    dropped = []
+    hub.on_discard = dropped.extend
+
+    assert hub.clear(discard_queued=True) == ["leaving-job"]
+    assert hub.tasks[task_id]["state"] == p.CANCELLED
+    assert dropped == ["leaving-job"]
 
 
 def test_prune_drops_only_old_finished_tasks(tmp_path):
