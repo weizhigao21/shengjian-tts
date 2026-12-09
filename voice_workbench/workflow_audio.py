@@ -2,15 +2,28 @@
 from collections import defaultdict
 from pathlib import Path
 import re
+import threading
+import time
 
 from .errors import VoiceError
 
 
 class WorkflowAudio:
+    # The reference scan walks every distinct voice in the library. It used to
+    # run once per delivered clip, so an 8-clip workflow batch paid it 8 times;
+    # on a 57k-row library that held the store lock long enough to leave the
+    # scheduler's next batch waiting while the GPU was idle. The answer only
+    # changes when the config or the segment table changes, so keep it briefly.
+    REFERENCE_TTL = 60.0
+
     def __init__(self, manager):
         self.manager = manager
         self.root = manager.root / "workflow-audio"
         self.root.mkdir(exist_ok=True)
+        self._reference_lock = threading.Lock()
+        self._reference_key = None
+        self._reference_at = 0.0
+        self._reference_cache = set()
 
     def path(self, record):
         filename = record["audio"]
@@ -70,19 +83,41 @@ class WorkflowAudio:
     def _reference_paths(self):
         # Legacy configurations sometimes used a generated clip directly as a
         # cloning reference. Preserve that asset even after its workflow record.
-        pending = [self.manager.config.read()]
-        raw = set()
-        while pending:
-            value = pending.pop()
-            if isinstance(value, dict):
-                for field in ("reference_audio", "emotion_reference_audio"):
-                    reference = value.get(field)
-                    if isinstance(reference, str) and reference:
-                        raw.add(reference)
-                pending.extend(v for v in value.values() if isinstance(v, (dict, list)))
-            elif isinstance(value, list):
-                pending.extend(value)
-        return {Path(value).resolve() for value in raw} | self.manager.store.reference_audio_paths()
+        #
+        # `reference_audio_paths()` is the expensive half: it scans every
+        # distinct voice JSON in the segment table. Cache the combined answer
+        # against the config mtime and the newest segment row, so each delivery
+        # in one workflow batch does not repeat the scan.
+        config = self.manager.config.read()
+        try:
+            config_stamp = Path(self.manager.config.path).stat().st_mtime_ns
+        except (OSError, TypeError, AttributeError):
+            config_stamp = 0
+        try:
+            segment_stamp = self.manager.store.reference_stamp()
+        except (AttributeError, TypeError):
+            segment_stamp = None
+        key = (config_stamp, segment_stamp)
+        now = time.monotonic()
+        with self._reference_lock:
+            if key == self._reference_key and now - self._reference_at < self.REFERENCE_TTL:
+                return set(self._reference_cache)
+            pending = [config]
+            raw = set()
+            while pending:
+                value = pending.pop()
+                if isinstance(value, dict):
+                    for field in ("reference_audio", "emotion_reference_audio"):
+                        reference = value.get(field)
+                        if isinstance(reference, str) and reference:
+                            raw.add(reference)
+                    pending.extend(v for v in value.values() if isinstance(v, (dict, list)))
+                elif isinstance(value, list):
+                    pending.extend(value)
+            answer = {Path(value).resolve() for value in raw} | self.manager.store.reference_audio_paths()
+            self._reference_key, self._reference_at = key, now
+            self._reference_cache = set(answer)
+            return answer
 
     def delivered(self, filename):
         # Idempotent so a lost acknowledgement can be retried without regeneration.

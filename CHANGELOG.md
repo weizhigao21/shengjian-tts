@@ -1,5 +1,53 @@
 # 更新记录
 
+## 0.19.10 · 2026-12-09（引用缓存不再被同音色新批次打穿）
+
+**0.19.9 的缓存键用了最新 rowid，外部工作流每建一个新子任务都会让它失效，8 条交付仍可能逐条重扫。**
+
+- **Store 维护引用集合**：`reference_audio_paths()` 首次扫一次，之后只把
+  `append()` 里出现的新 `reference_audio` / `emotion_reference_audio` 增量加入；
+  同音色新建批次不会刷新缓存。
+- **`reference_stamp()` 改为引用版本号**：只有真正新增一个引用路径才递增；
+  配置变更仍由 `WorkflowAudio` 的 config mtime 负责失效。
+- **回归**：新增/保留缓存用例；`test_workflow_audio_cache` 验证重复释放只扫一次，
+  `test_batch_inference`、`test_workflow_retention`、`test_dispatch_fixes`
+  共 **75 passed, 1 skipped**。
+
+## 0.19.9 · 2026-12-09（不再逐条重扫 57k 行引用）
+
+**修掉 GPU 空转的真凶：每交付一条工作流音频，都把整个片段库的 voice 重扫一遍。**
+
+- **引用路径缓存**：`WorkflowAudio._reference_paths()` 原来每次 `release` 都执行
+  `SELECT DISTINCT voice FROM segments`，实测 57k 行要 **1.07 秒**；外部工作流
+  每批 8 条、每条下载后各触发一次释放，等于把 GPU 生成完的 5–8 秒又用
+  **8.5 秒数据库扫描**填满，任务包看起来 20 多秒、GPU 只有 18%。
+- **按廉价指纹失效**：缓存键是配置文件的 mtime + `segments` 的最新 rowid；
+  新任务/新音色或配置变更才重算，同一批内的 8 次交付复用同一份引用集合。
+  并发释放用独立锁串行，避免重复扫描。
+- **新增 `Store.reference_stamp()`**：只读 `MAX(rowid)`（0.36 ms），比被保护的
+  全表 voice 扫描便宜两个数量级。
+- **回归**：新增重复释放不重扫、配置/片段变化后必须重扫的用例；本机
+  `reference_audio_paths` 实测 1.07 秒，缓存命中后仅一次。
+
+## 0.19.8 · 2026-12-09（本机回填也异步）
+
+**修掉本机工人 8 条回传串行等作品采纳的尾巴。**
+
+- **本机回填异步**：`MasterHub.accept_result(..., wait_adoption=False)` 只把
+  音频写进 inbox、落账并立即返回；复制、WAV 校验、写作品库和缓存交给
+  `returner` 后台队列。`LocalWorker` 已切到这个路径。此前 0.19.7 只修了
+  从机 HTTP 上传，本机 `accept_result` 仍然是每条同步采纳，8 条会多等
+  十几秒。
+- **回执先落盘**：异步路径先保存 `received` 再交给后台采纳，避免任务已
+  关单、账本里却没有回执。
+- **字幕期间保留 worker 进程**：`PROCESS_GRACE` 从 5 分钟放宽到 60 分钟；
+  权重仍按 2 分钟空闲释放给 ASR，但解释器和 qwen 导入不再在每个字幕步骤
+  后重付 10 秒冷启动。
+- **兼容旧协议**：v2 客户端默认仍同步等待采纳；队列满或 returner 未启动时
+  自动回退同步，不丢音频。
+- **回归**：新增“本机回填不等待采纳”用例；派活测试
+  `tests/test_dispatch_fixes.py tests/test_dispatch.py` 为 **36 passed**。
+
 ## 0.19.7 · 2026-12-09（回传不停 GPU；字幕退出后恢复图加速）
 
 **修掉两个相互放大的慢点：任务包收尾等回填，以及字幕进程退出后一直停在慢循环。**

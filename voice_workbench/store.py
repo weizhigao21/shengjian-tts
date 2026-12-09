@@ -57,6 +57,9 @@ class Store:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self._reference_paths_cache = set()
+        self._reference_paths_ready = False
+        self._reference_version = 0
         path = self.root / "tasks.sqlite3"
         if path.is_file():
             with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as existing:
@@ -177,6 +180,10 @@ class Store:
         now = time.time()
         snapshot = json.dumps(voice, ensure_ascii=False)
         with self.lock, self.db:
+            self._remember_voice(voice)
+            for segment in segments:
+                prepared = segment.get("prepared_voice")
+                self._remember_voice(prepared.voice if prepared else voice)
             editor_state = self.fixed_editor_state(job_id, editor_state)
             title, automatic = self.document_title(job_id, title, script, segments)
             record_only = self.db.execute("SELECT record_only FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
@@ -689,12 +696,43 @@ class Store:
             return {f"{r[0]}:{r[1]}" for r in self.db.execute("""SELECT job_id,idx FROM segments
                 WHERE audio=? AND audio_storage=? AND audio_deleted=0""", (filename, storage))}
 
+    def reference_stamp(self):
+        """Cheap change stamp for `reference_audio_paths`'s voice scan.
+
+        It only moves when a voice introduces a reference path that was not
+        already cached. Creating another batch with the same voice must not
+        invalidate the workflow release cache; under an active external
+        workflow that would turn every delivered clip back into a full scan.
+        """
+        return self._reference_version
+
+    def _remember_voice(self, voice):
+        """Add a voice's reference paths without rescanning the segment table.
+
+        Caller holds `self.lock`. The cache is seeded lazily by
+        `reference_audio_paths`; adding here is safe before that seed because
+        the seed unions with this set.
+        """
+        if not isinstance(voice, dict):
+            return
+        for field in ("reference_audio", "emotion_reference_audio"):
+            value = voice.get(field)
+            if not isinstance(value, str) or not value:
+                continue
+            path = Path(value).resolve()
+            if path not in self._reference_paths_cache:
+                self._reference_paths_cache.add(path)
+                self._reference_version += 1
+
     def reference_audio_paths(self):
         with self.lock:
-            raw = {voice.get(field) for r in self.db.execute(
-                "SELECT DISTINCT voice FROM segments WHERE voice IS NOT NULL AND voice!=''")
-                for voice in [json.loads(r[0])] for field in ("reference_audio", "emotion_reference_audio")}
-            return {Path(value).resolve() for value in raw if value}
+            if not self._reference_paths_ready:
+                raw = {voice.get(field) for r in self.db.execute(
+                    "SELECT DISTINCT voice FROM segments WHERE voice IS NOT NULL AND voice!=''")
+                    for voice in [json.loads(r[0])] for field in ("reference_audio", "emotion_reference_audio")}
+                self._reference_paths_cache.update(Path(value).resolve() for value in raw if value)
+                self._reference_paths_ready = True
+            return set(self._reference_paths_cache)
 
     def release_workflow_audio(self, records, reason, cache_filenames=()):
         with self.lock, self.db:

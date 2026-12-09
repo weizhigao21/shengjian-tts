@@ -321,6 +321,56 @@ def test_expired_run_keeps_upload_grace_for_the_same_epoch(tmp_path):
                       items=[first["id"], second["id"]])["state"] == p.DONE
 
 
+def test_local_accept_result_keeps_every_receipt_before_done(tmp_path):
+    """8 条异步回填后 report DONE，账本必须仍有 8 条 received。"""
+    hub = MasterHub(tmp_path, on_result=lambda task, index, path: {"adopted": False, "reason": "test"})
+    assert hub.start_returner()
+    items = [{"idx": i, "text": f"第{i}段"} for i in range(1, 9)]
+    ident = _plan(hub, items, chunk=8)["created"][0]
+    run = hub.poll("slave-a", "STUDIO")["run"]
+    hub.start("slave-a", run["id"], run["epoch"])
+    for item in run["items"]:
+        data = wav_bytes(str(item["idx"]).encode())
+        hub.accept_result("slave-a", run["id"], item["idx"], data,
+                          hashlib.sha256(data).hexdigest(), wait_adoption=False)
+    hub.report("slave-a", run["id"], p.DONE, 8, 8)
+    with hub.lock:
+        task = hub.tasks[ident]
+        assert task["state"] == p.DONE
+        assert len(task["received"]) == 8
+
+
+def test_local_accept_result_returns_before_the_adoption_finishes(tmp_path):
+    """本机工人也不能一条条等采纳；否则 8 条回传会串行堵住本地引擎。"""
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_adopt(task, index, path):
+        started.set()
+        release.wait(2.0)
+        return {"adopted": True, "reason": "", "audio": "adopted.wav"}
+
+    hub = MasterHub(tmp_path, on_result=slow_adopt)
+    assert hub.start_returner()
+    ident = _plan(hub, [{"idx": 1, "text": "一"}])["created"][0]
+    run = hub.poll("slave-a", "STUDIO")["run"]
+    hub.start("slave-a", run["id"], run["epoch"])
+    data = wav_bytes(b"local-async")
+    answer = hub.accept_result("slave-a", run["id"], 1, data,
+                               hashlib.sha256(data).hexdigest(),
+                               wait_adoption=False)
+
+    assert answer["ok"] is True and answer["queued"] is True
+    assert answer["adopted"] is False
+    assert started.wait(1.0), "本机回填没有进入后台队列"
+    release.set()
+    deadline = time.time() + 2.0
+    while time.time() < deadline and hub.snapshot()["returner"]["pending"]:
+        time.sleep(0.02)
+    assert hub.tasks[ident]["adopted_count"] == 1
+    assert hub.tasks[ident]["received"][run["items"][0]["id"]]["adoption"] == "adopted"
+
+
 def test_http_upload_returns_before_the_adoption_finishes(tmp_path):
     """回填不能堵在 HTTP 响应里：从机最后一条上传要立刻放 GPU 接下一包。"""
     started = threading.Event()

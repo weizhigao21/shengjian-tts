@@ -1384,8 +1384,10 @@ class MasterHub:
                error: str = "") -> dict:
         return legacy.report(self, slave, ident, state, done, total, error)
 
-    def accept_result(self, slave: str, ident: str, index, data: bytes, digest: str) -> dict:
-        return legacy.accept_result(self, slave, ident, index, data, digest)
+    def accept_result(self, slave: str, ident: str, index, data: bytes, digest: str,
+                      wait_adoption: bool = True) -> dict:
+        return legacy.accept_result(self, slave, ident, index, data, digest,
+                                    wait_adoption=wait_adoption)
 
     def start_returner(self, workers: int = 2):
         """启动后台回填队列。重复调用安全；没有 `on_result` 时保持同步路径。"""

@@ -69,11 +69,15 @@ def report(hub: "MasterHub", slave: str, ident: str, state: str,
 
 
 def accept_result(hub: "MasterHub", slave: str, ident: str, index, data: bytes,
-                  digest: str) -> dict:
+                  digest: str, wait_adoption: bool = True) -> dict:
     """收一段回传的音频。校验不过就拒收——损坏的 wav 进库比缺一段更难查。
 
     收下只是第一步：还要交回作品。回填放在锁外做，因为它要读 DB、读 wav 头、
     写目标目录，在池子的锁里做会把别人的认领一起堵住。
+
+    `wait_adoption=False` 给本机工人用：和 HTTP v3 一样先把回执落账，作品
+    采纳交给 `start_returner()` 的后台队列。否则本机 8 条回传会串行等 8 次
+    复制/校验，任务包尾部会凭空多出十几秒。
     """
     payload = bytes(data or b"")
     actual = hashlib.sha256(payload).hexdigest()
@@ -109,10 +113,19 @@ def accept_result(hub: "MasterHub", slave: str, ident: str, index, data: bytes,
                                         "at": hub.clock(), "index": index}
         task["done"] = len(task["received"])
         hub.counters["received"] = hub.counters.get("received", 0) + 1
+        # 异步回填也必须先把回执落盘：后台采纳可能比 report DONE 晚，不能
+        # 让任务已经关单、账本里却没有 received。
+        hub._save(task)
         hub.note(f"收回任务 {ident} 的第 {index} 段（{len(payload) / 1024:.0f} KB）")
         snapshot = dict(task)
-    returned = hub._return(snapshot, index, target)
+        epoch = int(task["epoch"])
+    queued = False
+    if not wait_adoption and getattr(hub, "_return_started", False):
+        queued = hub._enqueue_return(ident, epoch, index, target)
+    returned = ({"adopted": False, "reason": "queued"}
+                if queued else hub._return(snapshot, index, target))
     return {"ok": True, "index": index, "bytes": len(payload),
             "adopted": bool(returned.get("adopted")),
             "reason": str(returned.get("reason") or ""),
+            "queued": queued,
             "duplicate": False}

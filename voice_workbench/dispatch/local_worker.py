@@ -188,7 +188,8 @@ class LocalWorker:
             # 交回用任务里的 idx，不是本机生成的 idx：主端按它找原片段。
             try:
                 hub.accept_result("master-local", ident, int(wanted[position]["idx"]),
-                                  data, hashlib.sha256(data).hexdigest())
+                                  data, hashlib.sha256(data).hexdigest(),
+                                  wait_adoption=False)
             except (ValueError, LookupError, PermissionError) as exc:
                 self._fail(hub, ident, f"回传被拒：{exc}")
                 return

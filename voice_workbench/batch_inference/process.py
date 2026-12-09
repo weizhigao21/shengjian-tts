@@ -18,7 +18,10 @@ STALL_SECONDS = 90
 # the process costs 8-50 s of interpreter and library import; loading the weights
 # costs 5-8 s. Throwing both away at the first idle minute threw away the
 # expensive half, so the process outlives the model by this much.
-PROCESS_GRACE = 300
+# Since the interpreter is cheap to keep and expensive to rebuild, keep it
+# resident across a subtitle-extraction gap. The weights are still released
+# after the short idle timeout so ASR can have the VRAM.
+PROCESS_GRACE = 3600
 
 
 def batch_budget(timeout, loaded=True):
