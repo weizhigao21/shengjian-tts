@@ -1,8 +1,8 @@
-"""从机「运行库」自检：四项灯，决定这台电脑现在能不能接活。
+"""从机「运行库」自检：五行灯，决定这台电脑现在能不能接活。
 
 为什么不直接把设置页那堆字段搬过来：从机窗口只有 420 px 宽，而设置页的引擎
 卡片有十来行。用户在这台电脑上只需要回答一个问题——「能不能干活，不能的话
-缺什么」。所以这里把引擎、CUDA 运行库、批量模型、批量后端压成四行，
+缺什么」。所以这里把引擎、CUDA 运行库、批量模型、音色路径、批量后端压成五行，
 `blocker` 取第一块短板，界面只显示这一句。
 
 `engines.listing()` 会读 PE 导入表（有 lru_cache，但首次仍要几十毫秒），
@@ -31,7 +31,7 @@ class RuntimeReport:
         return value
 
     def _build(self) -> dict:
-        items = [self._engine(), self._cuda(), self._model(), self._batch()]
+        items = [self._engine(), self._cuda(), self._model(), self._paths(), self._batch()]
         short = next((item for item in items if not item["ok"]), None)
         return {"ready": short is None, "blocker": "" if short is None else short["detail"],
                 "items": items, "checked": int(self.clock())}
@@ -99,6 +99,47 @@ class RuntimeReport:
         return {"key": "model", "label": "批量模型", "ok": True,
                 "text": f"{_weight_label(folder)} · {len(voices)} 个音色",
                 "path": str(folder), "detail": ""}
+
+    def _paths(self) -> dict:
+        """音色里记的绝对路径还在不在。
+
+        这一项专门补「批量跑一半整批失败、界面只说语音服务异常」那种情况：模型
+        实体会随引擎升级搬进 `models/versions/<哈希>/`，便携目录 `C:\\DIY\\声笺\\data`
+        会被删，`%TEMP%` 别名会被系统清理，而音色卡片存的是当时那台机器的绝对路径。
+        生成时 `voice_paths.repair` 会按同名找回并纠正，这里负责把结果**提前**显示出来：
+        找得回来给绿灯（写清楚纠正了几处），找不回来才是红灯。
+        """
+        from ..voice_paths import repair
+
+        try:
+            voices = self.manager.config.voices()
+        except Exception:                            # noqa: BLE001
+            voices = []
+        if not voices:
+            return {"key": "paths", "label": "音色路径", "ok": True, "text": "暂无音色", "detail": ""}
+        try:
+            root = Path(self.manager.root)
+        except Exception:                            # noqa: BLE001
+            root = Path(".")
+        healed = lost = 0
+        first = ""
+        for voice in voices:
+            for note in repair(voice, root)[1]:
+                if "已纠正" not in note and "仍找不到" not in note:
+                    continue
+                if "已纠正" in note:
+                    healed += 1
+                else:
+                    lost += 1
+                first = first or note
+        if lost:
+            return {"key": "paths", "label": "音色路径", "ok": False, "text": f"{lost} 处路径丢失",
+                    "detail": "音色记录的模型或推理程序已经找不到，重新接收一次资产，或在设置里重选模型。",
+                    "sample": first}
+        if healed:
+            return {"key": "paths", "label": "音色路径", "ok": True, "text": f"自动纠正 {healed} 处",
+                    "detail": f"路径随目录搬过家，生成时会自动改用同名文件：{first}", "sample": first}
+        return {"key": "paths", "label": "音色路径", "ok": True, "text": f"{len(voices)} 个音色就位", "detail": ""}
 
     def _batch(self) -> dict:
         try:

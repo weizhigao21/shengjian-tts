@@ -5,12 +5,14 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 
 import pytest
 
 from voice_workbench.audio_cpp import AudioCppRunner
-from voice_workbench.native_paths import NativePaths
+from voice_workbench.native_paths import STALE_AFTER_DAYS, NativePaths, stable_alias_root
 from voice_workbench.manager import Manager
 from test_model_capabilities import kokoro
 from voice_workbench.schemas import VoiceConfig
@@ -180,3 +182,82 @@ def test_shared_mapping_defers_only_owned_aliases_and_retries_after_all_runners_
             process.kill()
         first.interrupt()
         second.interrupt()
+
+
+def unicode_model(tmp_path):
+    folder = tmp_path / "中文模型"
+    folder.mkdir(exist_ok=True)
+    model = folder / "权重.gguf"
+    model.write_bytes(b"GGUF stable alias")
+    return model
+
+
+def test_stable_alias_root_keeps_aliases_out_of_temp(tmp_path):
+    """别名建在数据目录的英文祖先下，`%TEMP%` 被清理不会再带走正在用的模型。"""
+    data = tmp_path / "data"
+    data.mkdir()
+    stable = stable_alias_root(data)
+    assert stable is not None and str(stable).isascii() and stable.name == "shengjian-native"
+    model = unicode_model(tmp_path)
+    paths = NativePaths(stable)
+    alias = Path(paths.model(model))
+    assert alias.parent == paths.root and paths.root.parent.name == "aliases"
+    assert os.path.samefile(alias, model)
+    assert paths.close() and not paths.root.exists() and stable.is_dir()
+
+
+def test_alias_purged_outside_is_rebuilt_instead_of_staying_dead(tmp_path):
+    """别名被外部清掉（存储感知、手工清目录）后，下一次准备路径要能重新链上。"""
+    stable = stable_alias_root(tmp_path)
+    model = unicode_model(tmp_path)
+    paths = NativePaths(stable)
+    alias = Path(paths.model(model))
+    alias.unlink()
+    again = Path(paths.model(model))
+    assert again == alias and os.path.samefile(again, model)
+    # 名字被别的内容占了也要换回真身，否则引擎读到的是垃圾。
+    alias.write_bytes(b"stale")
+    assert os.path.samefile(Path(paths.model(model)), model)
+    paths.close()
+
+
+def test_two_engines_on_one_data_dir_get_their_own_alias_folder(tmp_path):
+    stable = stable_alias_root(tmp_path)
+    model = unicode_model(tmp_path)
+    first, second = NativePaths(stable), NativePaths(stable)
+    try:
+        assert first.root != second.root
+        assert os.path.samefile(Path(first.model(model)), Path(second.model(model)))
+        assert len(first.roots) == len(second.roots) == 1
+    finally:
+        first.close()
+        second.close()
+    assert not first.root.exists() and not second.root.exists()
+
+
+def test_sweep_clears_only_crash_leftovers_past_the_grace_period(tmp_path):
+    stable = stable_alias_root(tmp_path)
+    (stable / "aliases").mkdir(parents=True, exist_ok=True)
+    old, fresh = stable / "aliases" / "deadbeef", stable / "aliases" / "cafebabe"
+    for folder in (old, fresh):
+        folder.mkdir()
+    stamp = time.time() - (STALE_AFTER_DAYS + 1) * 86400
+    os.utime(old, (stamp, stamp))
+    try:
+        paths = NativePaths(stable)
+        assert not old.exists() and fresh.exists() and paths.root.exists()
+        paths.close()
+        assert fresh.exists()
+    finally:
+        import shutil
+        shutil.rmtree(fresh, ignore_errors=True)
+
+
+def test_fallback_to_temp_when_no_stable_root_is_given(tmp_path):
+    """没传稳定根时行为不变：一次实例一个临时目录，close 即删。"""
+    paths = NativePaths()
+    try:
+        assert str(paths.root).startswith(str(Path(tempfile.gettempdir())))
+    finally:
+        paths.close()
+    assert not paths.root.exists()

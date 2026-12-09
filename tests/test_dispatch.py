@@ -256,8 +256,8 @@ def test_local_api_answers_the_slave_console_in_one_request(tmp_path):
         answer = client.get("/handoff/slave").json()
         assert answer["agent"]["state"] == p.OFF
         assert answer["agent"]["enabled"] is False
-        assert [item["key"] for item in answer["runtime"]["items"]] == ["engine", "cuda", "model", "batch"]
-        # 四项都有短标签与「怎么办」，界面不必自己拼句子。
+        assert [item["key"] for item in answer["runtime"]["items"]] == ["engine", "cuda", "model", "paths", "batch"]
+        # 五行都有短标签与「怎么办」，界面不必自己拼句子。
         assert all(item["text"] is not None and "detail" in item for item in answer["runtime"]["items"])
 
 

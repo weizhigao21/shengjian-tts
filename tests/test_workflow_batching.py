@@ -108,6 +108,7 @@ class ParallelProbe:
         self.hold = threading.Event()
         self.entered = threading.Event()
         self.fail = set()
+        self.gone = set()
         self.interrupts = 0
 
     def runner(self, root=None):
@@ -128,6 +129,10 @@ class ParallelProbe:
                         if request["text"] in probe.fail:
                             probe.fail.remove(request["text"])
                             raise RuntimeError("CUDA out of memory")
+                        if request["text"] in probe.gone:
+                            # GPU 被驱动复位时的真实样子：引擎先死，服务侧只拿到连接被重置。
+                            probe.gone.discard(request["text"])
+                            raise ConnectionResetError(10054, "远程主机强迫关闭了一个现有的连接。")
                     time.sleep(.04)
                     make_wave(request["output"])
                 finally:
@@ -194,6 +199,40 @@ def test_parallel_oom_retries_once_in_serial_and_cancel_stops_every_lane(tmp_pat
         manager.cancel(cancel)
         job = wait_job(manager.store.get, cancel)
         assert {s["status"] for s in job["segments"]} == {"cancelled"}
+    finally:
+        probe.hold.clear()
+        manager.close()
+
+
+def test_engine_gone_downgrades_and_retries_like_oom(tmp_path, monkeypatch):
+    """引擎进程没了（GPU 复位、被杀）和显存不足一样：降单实例 + 失败段自动重试一次。
+
+    以前只有 `GPU_OUT_OF_MEMORY` 会走这条路，连接被重置判成 UNKNOWN，段直接标失败，
+    整批就在半路停了，界面只剩一句「语音服务异常中断」。
+    """
+    probe = ParallelProbe()
+    probe.gone.add("gone")
+    manager = parallel_manager(tmp_path, monkeypatch, probe)
+    try:
+        work = manager.submit("gone", "default", [{"text": "gone"}, {"text": "second"}], workflow_key="gone-run")
+        assert wait_job(manager.store.get, work, ("done",))["completed"] == 2
+        assert probe.calls.count("gone") == 2 and work in manager.serial_jobs
+        assert "推理引擎中断" in manager.status()["performance_notice"]
+    finally:
+        probe.hold.clear()
+        manager.close()
+
+
+def test_engine_gone_without_workflow_marks_failure_once(tmp_path, monkeypatch):
+    """没有 workflow 归属的段不自动重试，避免非批量任务被反复重放；错误码要留对。"""
+    probe = ParallelProbe()
+    probe.gone.add("solo")
+    manager = parallel_manager(tmp_path, monkeypatch, probe)
+    try:
+        work = manager.submit("solo", "default", [{"text": "solo"}])
+        job = wait_job(manager.store.get, work)
+        assert job["segments"][0]["error"]["code"] == "ENGINE_EXITED"
+        assert probe.calls.count("solo") == 1
     finally:
         probe.hold.clear()
         manager.close()

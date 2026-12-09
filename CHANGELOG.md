@@ -1,5 +1,22 @@
 # 更新记录
 
+## 0.19.16 · 2026-12-10（批量云生成跑到一半不再整批丢掉）
+
+**修掉「服务突然断掉、这一批没跑完」：模型别名不再放在会被清理的临时目录、路径搬家能自己找回、引擎进程没了改成降批重试一次。**
+
+- **现象**：双语配音 428 段跑到 409 完成 / 2 失败，失败原因只有一句「『语音服务』异常中断，已自动重试，请检查模型状态」；这一批之后没有再生成，`qwen-batch.log` 末尾是两处 `OSError: [Errno 22] Invalid argument`。
+- **根因一：别名目录建在 `%TEMP%` 里**。为绕开老引擎不认中文路径，模型是硬链接到临时目录再交给引擎的；系统「存储感知」一清临时目录，引擎立刻回 `HTTP 500 model path does not exist: C:\...\Temp\shengjian-native-xxxx\qwen3-tts-....gguf`，整批在途段当场判死。库里那条真实失败原因就是这么来的，而 `%TEMP%` 下 `shengjian-native-*` 现在一个都不剩。
+- **根因二：路径记录是绝对路径，搬家不改记录，程序也没有「按同名找回」这一步**。模型实体会随引擎升级进 `data/models/versions/<哈希>/`，`C:\DIY\声笺\data` 那份便携数据 10-12 之后就不再更新（模型与 runtime 都在用户目录），任何一份配置留在旧位置都会整批必失败。本机复核：当前音色的 `model_dir` / `engine_executable` / `reference_audio` 三条都在，自检显示「2 个音色就位」，所以这一项是**防复发**——对端那份旧配置里的失效路径不会再变成一整批看不懂的失败。
+- **根因三：引擎先死，服务侧只看到一个管道错误**。GPU 被驱动复位（系统日志 `nvlddmkm` ID 153，05:36:28 与派活账本最后一批取消同一秒）时，worker 写进度失败、连接被重置，`describe_error` 归成 `UNKNOWN`；而 `manager._execute` 只对 `GPU_OUT_OF_MEMORY` 降批重试，于是这些段不重试、引擎也不重启。
+- **`native_paths` 换稳定别名根**：别名改放数据目录第一个英文祖先下的 `shengjian-native/aliases/<实例号>`，清理临时文件不会再带走正在用的模型；实例 `close()` 仍只删自己建的文件（硬链接不碰实体），崩溃留下的旧目录超过 7 天才扫。别名若被外部删掉，下一次准备路径会重新链上，而不是继续交一个死路径。
+- **新增 `voice_paths.repair`**：生成前检查音色的 `model_dir` / `engine_executable` / `reference_audio` / `emotion_reference_audio`，只在原路径不存在时按**同名同类型**（目录找目录、文件找文件）在 `models/versions`、`runtime/downloads`、`voices` 等处找回，本次生成直接改用同名实体（不改配置，后台线程不动别人的数据），并打一行 `[voice] …已纠正`；找不回来原样保留，绝不猜相似名字。
+- **错误码与重试**：连接重置、`[Errno 22] Invalid argument`、EPIPE、`WinError 10053/10054/10058` 归为 `ENGINE_EXITED`，引擎回 `path does not exist` 归为 `ENGINE_PATH_STALE`；两者与显存不足一样降为单实例并自动重试一次（每段一次），提示语改成「推理引擎中断，当前任务已降为单实例，失败片段自动重试一次」。读超时不算退出，仍走原来的超时逻辑。
+- **接口不再被生成拖死**：`Manager.status()` 以前在 `self.lock`（取活/暂停/取消的公共锁）里查库、读引擎状态，实测 `/health`、`/jobs` 卡满 45 秒超时，界面因此报「连接服务失败: timed out」。现在锁内只取内存字段，慢的几项移到锁外。
+- **服务退出留痕**：uvicorn 默认 `log_level=warning`，进程没了日志一个字都没有。`serve` 现在起止各写一行 `[service] 启动/退出 pid=…`，异常退出写原因；`timeout_graceful_shutdown` 3 → 10 秒（界面等 15 秒才硬杀），减少在途请求被强杀造成的端口空窗。
+- **从机自检加一行「音色路径」**：运行库面板现在五行，把第二类问题提前显示出来——找得回来给绿灯（写「自动纠正 N 处」），找不回来才是红灯并提示重新接收资产。
+- **兼容性**：`NativePaths()` 不传稳定根时行为与旧版一致；`segments` 无表结构变更；旧数据目录不需要迁移。截图里那句「语音服务」异常中断不在本机任何版本里，来自对端 `DESKTOP-G7A4CEA`（注册版本 0.19.7）报回的原文，建议同步升级。
+- **测试**：新增 `tests/test_voice_paths.py`（7 例）、`tests/test_engine_failure_mapping.py`（7 例）、`tests/test_native_paths.py` 增 5 例稳定别名根/断链重建/7 天清扫，`tests/test_workflow_batching.py` 增 2 例引擎断开的降批重试；全量 pytest 通过。
+
 ## 0.19.15 · 2026-12-10（派活遗留段不再在开机时自己生成）
 
 **修掉「没点生成却算了几千段」：启动核对把遗留段标成待处理，救活与开算分成两件事。**

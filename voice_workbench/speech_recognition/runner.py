@@ -21,7 +21,7 @@ import httpx
 from ..audio_cpp import AudioCppRunner
 from ..config import atomic_json
 from ..errors import VoiceError
-from ..native_paths import NativePaths
+from ..native_paths import NativePaths, stable_alias_root
 from ..runtime import external_environment
 from .languages import native_language
 
@@ -64,7 +64,7 @@ class RecognitionRunner(AudioCppRunner):
                 return self.process, self.endpoint
             self.interrupt()
             try:
-                self.native_paths = NativePaths()
+                self.native_paths = NativePaths(stable_alias_root(self.root))
                 with socket.socket() as probe:
                     probe.bind(("127.0.0.1", 0))
                     port = probe.getsockname()[1]

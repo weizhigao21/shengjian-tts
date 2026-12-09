@@ -1,5 +1,6 @@
 import argparse
 import os
+from datetime import datetime
 from pathlib import Path
 import sqlite3
 import sys
@@ -47,17 +48,26 @@ def main():
         # log 会把每次 200 都写进 service.log，长跑时一天能涨上百 MB。默认只留
         # warning 及以上，排查请求时用环境变量临时恢复 info。
         log_level = (os.environ.get("SHENGJIAN_SERVICE_LOG_LEVEL") or "warning").strip().lower()
+        # 默认 warning 时 uvicorn 连「正在关闭」都不写，进程没了日志里也一个字没有，
+        # 排查只能靠猜（这一轮就吃了这个亏）。起止各留一行，异常退出留原因。
+        def note(message):
+            print(f"[service] {datetime.now().strftime('%H:%M:%S')} pid={os.getpid()} {message}", flush=True)
         server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=args.port,
-                                             log_level=log_level, timeout_graceful_shutdown=3,
+                                             log_level=log_level, timeout_graceful_shutdown=10,
                                              loop="asyncio", http="h11", ws="none", lifespan="on"))
         app.state.server = server
         # A killed parent leaves this service listening; the marker is how the next
         # launch knows the occupant is its own leftover rather than another program.
         write_identity(args.data_dir, args.port)
+        note("启动")
         try:
             server.run()
+        except BaseException as exc:
+            note(f"异常退出 {type(exc).__name__}: {exc}")
+            raise
         finally:
             clear_identity(args.data_dir)
+            note("退出")
     elif args.mode == "slave":
         # 从机只开一个极简控制台：接指令、显示运行库，别的一概不给。
         from .desktop.slave_window import launch as launch_slave

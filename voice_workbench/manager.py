@@ -472,16 +472,27 @@ class Manager(BatchExecution, InferenceTelemetry):
             self.store.restore(job_id)
 
     def status(self):
+        """界面每一两秒拉一次；这里绝不能长时间持有 self.lock。
+
+        `self.lock` 同时是「取活、暂停、取消」的串行点，生成线程会在锁里做几毫秒的事。
+        以前把 `batch.status()`（引擎 IPC）、`config.performance()`（读文件）和
+        `store.queued_job_count()`（查库）都写在锁里，实测 `/health`、`/jobs` 会被拖到
+        45 秒以上，界面就只剩「连接服务失败: timed out」。所以锁内只搬内存字段，
+        慢的几项在锁外取，最坏情况是多显示半秒前的状态。
+        """
         with self.lock:
             batch = getattr(self.recognition, "batch_active", None)
-            return {"current": {"job_id": self.current[0], "index": self.current[1]} if self.current else None,
-                    "audio_editing": self.audio_editor.active,
-                    "recognition": self.recognition.active or ({"batch": batch} if batch else None),
-                    **self.execution_snapshot(),
-                    "inference": self.batch.status(compact=True),
-                    "inference_benchmark": self.benchmark.status(compact=True) if hasattr(self, 'benchmark') else {},
-                    "performance": self.config.performance(), "performance_notice": self.performance_notice,
-                    "queue": self.store.queued_job_count()}
+            state = {"current": {"job_id": self.current[0], "index": self.current[1]} if self.current else None,
+                     "audio_editing": self.audio_editor.active,
+                     "recognition": self.recognition.active or ({"batch": batch} if batch else None),
+                     "performance_notice": self.performance_notice,
+                     **self.execution_snapshot()}
+        state["inference"] = self.batch.status(compact=True)
+        if hasattr(self, "benchmark"):
+            state["inference_benchmark"] = self.benchmark.status(compact=True)
+        state["performance"] = self.config.performance()
+        state["queue"] = self.store.queued_job_count()
+        return state
 
     def batch_idle(self):
         """Worth unloading the batch worker: nothing running and nothing waiting.
@@ -769,10 +780,16 @@ class Manager(BatchExecution, InferenceTelemetry):
             atomic_json(self.root / "logs" / f"{job_id}-{index}.json", log)
             with self.lock:
                 if not self.stopping.is_set() and not cancelled.is_set():
-                    if error["code"] == "GPU_OUT_OF_MEMORY" and item.get("workflow") and self.active[slot]["capacity"] > 1 and (job_id, index) not in self.oom_retried:
+                    # 显存不足和「引擎进程没了」是同一种现场：GPU 被复位时 CUDA 上下文先死，
+                    # 服务侧只拿到一个管道/连接错误。两者都值得再试一次（先降成单实例），
+                    # 否则整批里那些只差一步的段会被一次环境抖动判死。
+                    recoverable = error["code"] in ("GPU_OUT_OF_MEMORY", "ENGINE_EXITED", "ENGINE_PATH_STALE")
+                    if recoverable and item.get("workflow") and self.active[slot]["capacity"] > 1 and (job_id, index) not in self.oom_retried:
                         self.serial_jobs.add(job_id)
                         self.oom_retried.add((job_id, index))
-                        self.performance_notice = "批量并发遇到显存不足，当前任务已降为单实例，失败片段自动重试一次。"
+                        self.performance_notice = ("批量并发遇到显存不足，当前任务已降为单实例，失败片段自动重试一次。"
+                                                   if error["code"] == "GPU_OUT_OF_MEMORY" else
+                                                   "推理引擎中断，当前任务已降为单实例，失败片段自动重试一次。")
                         self.store.requeue(job_id, index)
                     else:
                         self.store.finish(job_id, index, error=error, generation_seconds=generation_seconds,

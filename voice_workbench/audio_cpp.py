@@ -20,7 +20,8 @@ from .errors import VoiceError
 from .runner import ProcessRunner, check_voice
 from .model_info import KOKORO_LANGUAGES, model_ui, selected_mode
 from .generation_options import compatible_options
-from .native_paths import NativePaths
+from .native_paths import NativePaths, stable_alias_root
+from .voice_paths import repair as repair_voice
 from .index_emotion import emotion_mode, native_emotion
 
 
@@ -81,6 +82,7 @@ class AudioCppRunner:
         self.log_handle = None
         self.native_paths = None
         self.pending_paths = []
+        self.path_notes = []
 
     def start(self, voice, cancelled):
         load = voice.get("load_options", {})
@@ -93,7 +95,7 @@ class AudioCppRunner:
                 return self.process, self.endpoint
             self.interrupt()
             try:
-                self.native_paths = NativePaths()
+                self.native_paths = NativePaths(stable_alias_root(self.root))
                 with socket.socket() as probe:
                     probe.bind(("127.0.0.1", 0))
                     port = probe.getsockname()[1]
@@ -145,7 +147,15 @@ class AudioCppRunner:
         raise VoiceError("ENGINE_START_TIMEOUT", "统一引擎启动超时", "打开 audio-cpp.log 检查引擎启动过程。", "引擎启动")
 
     def generate(self, request, cancelled):
-        voice = request["voice"]
+        voice, notes = repair_voice(request["voice"], self.root)
+        if notes:
+            # 路径纠正只在第一次发生时说一句，避免每条段都刷一遍日志。
+            for note in notes:
+                if note not in self.path_notes:
+                    self.path_notes.append(note)
+                    print(f"[voice] {note}", flush=True)
+            self.path_notes = self.path_notes[-32:]
+            request = {**request, "voice": voice}
         check_voice(voice)
         process, endpoint = self.start(voice, cancelled)
         try:
@@ -171,6 +181,10 @@ class AudioCppRunner:
                 if "out of memory" in raw.lower() or "insufficient_memory" in raw.lower():
                     error = VoiceError("GPU_OUT_OF_MEMORY", "统一引擎报告内存或显存不足",
                                        "释放其他模型或 GPU 任务后重试；原始响应保存在该片段日志。", "模型加载或推理")
+                elif "model path does not exist" in raw.lower() or "path does not exist" in raw.lower():
+                    # 引擎懒加载时才去碰权重：别名目录被清理掉的失效，一定在这里暴露。
+                    error = VoiceError("ENGINE_PATH_STALE", f"统一引擎找不到模型文件：{raw}",
+                                       "权重别名已失效，重启引擎时会自动重建；本段会自动重试一次。", "模型加载或推理")
                 else:
                     error = VoiceError("ENGINE_HTTP_ERROR", f"统一引擎 HTTP {response.status_code}：{raw}",
                                        "检查片段日志中的原始响应和 audio-cpp.log；修正后仅重试失败片段。", "模型加载或推理")
