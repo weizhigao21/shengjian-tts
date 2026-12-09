@@ -124,7 +124,7 @@ class MasterPanel(QWidget):
         self.dispatch_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         self.dispatch_button = button("派发当前作品", self.dispatch_plan, "import")
         self.pause_button = button("暂停任务池", self.toggle_pause)
-        self.pause_button.setToolTip("暂停后不再给从机发新活；正在跑的这一批会跑完。")
+        self.pause_button.setToolTip("暂停后不再发新活，并撤回正在跑的这一批；恢复后重新派发。")
         self.paused = False
         self.pool_card = settings_group([settings_row(
             "任务池", self.dispatch_label, (self.dispatch_button, self.pause_button))])
@@ -364,7 +364,8 @@ class MasterPanel(QWidget):
     # -- 派发任务 ----------------------------------------------------------
     def toggle_pause(self):
         endpoint = "/handoff/dispatch/resume" if self.paused else "/handoff/dispatch/pause"
-        self.owner.call(lambda client: checked(client.post(endpoint, json={})),
+        payload = {} if self.paused else {"hard": True}
+        self.owner.call(lambda client: checked(client.post(endpoint, json=payload)),
                         lambda result: self.poll(),
                         lambda message: self.dispatch_label.setText("任务池操作失败：" + str(message)))
 
