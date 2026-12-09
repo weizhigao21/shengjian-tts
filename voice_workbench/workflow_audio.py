@@ -56,29 +56,43 @@ class WorkflowAudio:
         # -- a stale superset only postpones one delete to the next sweep, it can
         # never unlink a clip that is still referenced.
         references = self._reference_paths()
+        released, errors, completed, caches = [], [], [], []
+        pending_unlinks = []
         with self.manager.lock:
             groups = defaultdict(list)
             for record in records:
                 groups[(record["audio"], record["audio_storage"])].append(record)
-            released, errors, completed, caches = [], [], [], []
             for (filename, storage), selected in groups.items():
                 ids = {f"{r['job_id']}:{r['idx']}" for r in selected}
                 remaining = self.manager.store.audio_references(filename, storage) - ids
                 try:
                     path = self.path(selected[0])
-                    if not remaining and path.resolve() not in references:
-                        path.unlink(missing_ok=True)
-                        if storage == "permanent":
-                            caches.append(filename)
                 except (OSError, VoiceError) as exc:
                     errors.append(f"{filename}：{exc}")
                     continue
+                if not remaining and path.resolve() not in references:
+                    # Do not unlink while holding manager.lock: Windows
+                    # Defender or an open player can make unlink slow, and then
+                    # every /health and workflow request queues behind it.
+                    pending_unlinks.append((path, filename, storage, selected, ids))
+                else:
+                    completed.extend(selected)
+                    released.extend(sorted(ids))
+
+        for path, filename, storage, selected, ids in pending_unlinks:
+            try:
+                path.unlink(missing_ok=True)
+                if storage == "permanent":
+                    caches.append(filename)
                 completed.extend(selected)
                 released.extend(sorted(ids))
-            # One transaction for a historical batch; per-file commits made large
-            # libraries stall and repeated the same reference-path parsing.
-            self.manager.store.release_workflow_audio(completed, reason, caches)
-            return {"released": released, "errors": errors}
+            except OSError as exc:
+                errors.append(f"{filename}：{exc}")
+
+        if completed:
+            with self.manager.lock:
+                self.manager.store.release_workflow_audio(completed, reason, caches)
+        return {"released": released, "errors": errors}
 
     def _reference_paths(self):
         # Legacy configurations sometimes used a generated clip directly as a
@@ -132,7 +146,8 @@ class WorkflowAudio:
 
     def cleanup_all(self):
         with self.manager.lock:
-            if any(j["record_only"] and j["status"] in ("queued", "running")
-                   for j in self.manager.store.list(100000, include_workflow=True)):
-                raise VoiceError("ENGINE_BUSY", "工作流仍在生成，请完成或停止后清理", stage="工作流音频清理")
-            return self.release(self.manager.store.workflow_audio_records(), "history_cleanup")
+            busy = any(j["record_only"] and j["status"] in ("queued", "running")
+                       for j in self.manager.store.list(100000, include_workflow=True))
+        if busy:
+            raise VoiceError("ENGINE_BUSY", "工作流仍在生成，请完成或停止后清理", stage="工作流音频清理")
+        return self.release(self.manager.store.workflow_audio_records(), "history_cleanup")
