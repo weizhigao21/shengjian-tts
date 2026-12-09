@@ -27,6 +27,7 @@ def claim(hub: "MasterHub", slave: str, name: str = "", voices=None) -> dict | N
     with hub.lock:
         hub._sync()
         hub._expire()
+        hub._begin_peer_session()
         task = hub._take(slave, name, voices, hub.clock(), hub.lease)
         return public_view(task) if task else None
 
