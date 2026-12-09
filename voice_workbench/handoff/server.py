@@ -1140,7 +1140,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._json_body(hub.upload(
                     slave, tail[1], tail[3], self.headers.get(dispatch.EPOCH_HEADER) or 0,
                     data, self.headers.get(dispatch.DIGEST_HEADER) or "",
-                    spec=self.headers.get(dispatch.SPEC_HEADER) or ""), 200)
+                    spec=self.headers.get(dispatch.SPEC_HEADER) or "",
+                    wait_adoption=False), 200)
         except LookupError as exc:
             return self._dispatch_error(str(exc))
         except PermissionError as exc:

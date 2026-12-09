@@ -95,6 +95,39 @@ class StepGraphs:
         while len(self.failed) > 8:
             self.failed.popitem(last=False)
 
+    def relief(self, device=None):
+        """Return cache/pool memory before a retry check.
+
+        A graph's private pool dies with the graph; PyTorch's cached blocks die
+        with `empty_cache()`. The old rearm only asked the driver for free
+        memory, so after an external ASR process had filled the card it kept
+        seeing the same low number and stayed on the SDK loop even after the
+        process exited.
+        """
+        import torch
+        probe = getattr(torch.cuda, 'mem_get_info', None)
+        empty = getattr(torch.cuda, 'empty_cache', None)
+        if probe is None:
+            return False
+        try:
+            free = probe(device)[0]
+        except (RuntimeError, TypeError):
+            return False
+        if free >= REARM_HEADROOM:
+            return False
+        if empty:
+            empty()
+            try:
+                free = probe(device)[0]
+            except (RuntimeError, TypeError):
+                free = 0
+        if free < REARM_HEADROOM and self.entries:
+            self.entries.clear()
+            if empty:
+                empty()
+            return True
+        return False
+
     def acquire(self, key, build, safe_position):
         """Return a replayable step for this shape, or None to stay eager.
 
@@ -251,10 +284,17 @@ class TalkerPath:
                 'talker_downgrades': self.downgrades,
                 'talker_graph_rearms': self.rearms}
 
-    def rearm(self, device=None):
+    def rearm(self, device=None, force=False):
         """Try the whole-step graph again once the wait has passed and the card has room."""
-        if not self.downgraded or perf_counter() < self.retry_at or self.graphs is None:
+        if not self.downgraded or (not force and perf_counter() < self.retry_at) or self.graphs is None:
             return False
+        # 字幕进程退出后，缓存块不一定已经还给驱动；先回收再量。
+        relief = getattr(self.graphs, 'relief', None)
+        if callable(relief):
+            try:
+                relief(device or self.device)
+            except Exception:
+                pass
         try:
             import torch
             free = torch.cuda.mem_get_info(device or self.device)[0]

@@ -246,3 +246,52 @@ def test_a_finished_batch_clears_the_retry_backoff(monkeypatch):
     path.downgraded = False
     path.settle()
     assert path.streak == 0
+
+
+def test_tidy_reclaims_cached_graph_memory_before_rearming_after_pressure(monkeypatch):
+    """字幕进程退出后，PyTorch 缓存块还占着显存；先回收再量，不能一直慢循环。"""
+    free = [0]
+    calls = []
+
+    class Graphs:
+        captures = replays = fallbacks = reliefs = lights = 0
+        reason = ''
+
+        def relief(self, device):
+            calls.append(('relief', device))
+            free[0] = 4 * 1024**3
+            self.reliefs += 1
+            return False
+
+        def _free(self, device):
+            calls.append(('free', device))
+            return free[0]
+
+    path = fast.PredictorPath()
+    path.graphs, path.device = Graphs(), 'cuda'
+    path._downgrade()
+    assert path.downgraded
+
+    assert path.tidy() is True
+    assert path.downgraded is False and path.rearms == 1
+    assert calls[0] == ('relief', 'cuda')
+    assert ('free', 'cuda') in calls
+
+
+def test_tidy_stays_downgraded_when_the_card_is_really_still_full(monkeypatch):
+    class Graphs:
+        captures = replays = fallbacks = reliefs = lights = 0
+        reason = ''
+
+        def relief(self, device):
+            return False
+
+        def _free(self, device):
+            return 0
+
+    path = fast.PredictorPath()
+    path.graphs, path.device = Graphs(), 'cuda'
+    path._downgrade()
+
+    assert path.tidy() is False
+    assert path.downgraded is True and path.rearms == 0

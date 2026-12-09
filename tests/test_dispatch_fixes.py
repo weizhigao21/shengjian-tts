@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import hashlib
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -317,3 +319,37 @@ def test_expired_run_keeps_upload_grace_for_the_same_epoch(tmp_path):
     assert len(hub.tasks[ident]["received"]) == 2
     assert hub.commit("slave-a", run["id"], run["epoch"],
                       items=[first["id"], second["id"]])["state"] == p.DONE
+
+
+def test_http_upload_returns_before_the_adoption_finishes(tmp_path):
+    """回填不能堵在 HTTP 响应里：从机最后一条上传要立刻放 GPU 接下一包。"""
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_adopt(task, index, path):
+        started.set()
+        release.wait(2.0)
+        return {"adopted": True, "reason": "", "audio": "adopted.wav"}
+
+    hub = MasterHub(tmp_path, on_result=slow_adopt)
+    assert hub.start_returner()
+    ident = _plan(hub, [{"idx": 1, "text": "一"}])["created"][0]
+    run = hub.poll("slave-a", "STUDIO")["run"]
+    hub.start("slave-a", run["id"], run["epoch"])
+    item = run["items"][0]
+    data = wav_bytes(b"async")
+    answer = hub.upload("slave-a", run["id"], item["id"], run["epoch"], data,
+                        hashlib.sha256(data).hexdigest(), spec=item["spec"],
+                        wait_adoption=False)
+
+    assert answer["ok"] is True and answer["queued"] is True
+    assert answer["adopted"] is None
+    assert started.wait(1.0), "后台回填没有启动"
+    # 回填还卡着时，commit 仍应按「文件到齐」完成，从机才能立刻领下一包。
+    assert hub.commit("slave-a", run["id"], run["epoch"], items=[item["id"]])["state"] == p.DONE
+    release.set()
+    deadline = time.time() + 2.0
+    while time.time() < deadline and hub.snapshot()["returner"]["pending"]:
+        time.sleep(0.02)
+    assert hub.tasks[ident]["adopted_count"] == 1
+    assert hub.tasks[ident]["received"][item["id"]]["adoption"] == "adopted"

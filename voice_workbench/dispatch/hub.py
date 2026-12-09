@@ -32,6 +32,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import queue
 import secrets
 import threading
 import time
@@ -76,6 +77,15 @@ class MasterHub:
         self.events: deque = deque(maxlen=64)
         # 收回来的音频怎么装回作品，由主端注入（hub 自己只认 data_dir，没有 DB）。
         self.on_result = on_result
+        # 回填（复制/校验/写作品库/写缓存）比从机上传慢得多。HTTP 上传如果
+        # 同步等回填，从机就要在最后一个 8 条包上等 4～5 秒，GPU 只能空转。
+        # 这里把回填放进有限队列：上传只落 inbox 并记账，马上回包；后台
+        # worker 继续把音频装回作品。`start_returner()` 由 Manager 注入
+        # `on_result` 后启动；测试直接设置 `on_result` 时仍走同步路径。
+        self._return_queue: queue.Queue = queue.Queue(maxsize=256)
+        self._return_pending = 0
+        self._return_started = False
+        self._return_workers: list[threading.Thread] = []
         # 丢弃整批任务后，由主端清理这些 job 的本地队列（隐藏批量任务直接
         # 删掉；用户作品只撤派活、保留作品数据）。
         self.on_discard = None
@@ -1201,11 +1211,15 @@ class MasterHub:
             return 0
 
     def upload(self, slave: str, run: str, ref, epoch, data: bytes, digest: str,
-               spec: str = "") -> dict:
+               spec: str = "", wait_adoption: bool = True) -> dict:
         """收一条。同一 sha256 重复上传直接回 duplicate，不再写盘、不再回填。
 
         两阶段：锁内只做身份/回执判定，写盘与 WAV 校验在锁外，最后再进锁
         复核 epoch 并落账本。慢速网络上传 60MB 时不会再卡住整个调度器。
+
+        `wait_adoption=False` 是 HTTP 批量路径用的：回执落账后立即返回，
+        回填交给 `start_returner()` 的后台队列。这样从机最后一条上传不必
+        等主端复制、校验、写作品库和缓存，commit 后能马上领下一包。
         """
         payload = bytes(data or b"")
         if not payload:
@@ -1269,9 +1283,12 @@ class MasterHub:
             self.note(f"收回任务 {task['id']} 的第 {index} 段（{len(payload) / 1024:.0f} KB）")
             self._save(task)
             snapshot = dict(task)
-        returned = self._return(snapshot, index, target)
+        returned = (self._return(snapshot, index, target) if wait_adoption
+                    else self._return_async(snapshot, index, target))
+        adopted = returned.get("adopted")
         return {"ok": True, "item": item["id"], "index": index, "duplicate": False,
-                "bytes": len(payload), "adopted": bool(returned.get("adopted")),
+                "bytes": len(payload), "adopted": adopted,
+                "queued": bool(returned.get("queued")),
                 "reason": str(returned.get("reason") or "")}
 
     def commit(self, slave: str, run: str, epoch, items=None, outcome: str = "ok",
@@ -1370,6 +1387,85 @@ class MasterHub:
     def accept_result(self, slave: str, ident: str, index, data: bytes, digest: str) -> dict:
         return legacy.accept_result(self, slave, ident, index, data, digest)
 
+    def start_returner(self, workers: int = 2):
+        """启动后台回填队列。重复调用安全；没有 `on_result` 时保持同步路径。"""
+        with self.lock:
+            if self._return_started or self.on_result is None:
+                return self._return_started
+            self._return_started = True
+            for number in range(max(1, int(workers))):
+                thread = threading.Thread(target=self._return_loop, daemon=True,
+                                          name=f"dispatch-return-{number}")
+                thread.start()
+                self._return_workers.append(thread)
+        self._resume_returns()
+        return True
+
+    def _resume_returns(self):
+        """进程重启后补做 inbox 里已经有回执、但还没回填的音频。
+
+        只处理仍属于当前 epoch 且未取消/未失败的任务；回执里已经带
+        `adoption` 的说明上次已经处理过，不重复装回。
+        """
+        pending = []
+        with self.lock:
+            for task in self.tasks.values():
+                if task.get("state") in (p.CANCELLED, p.FAILED):
+                    continue
+                for ident, receipt in (task.get("received") or {}).items():
+                    if "adoption" in receipt:
+                        continue
+                    index = int(receipt.get("index", -1))
+                    if index < 0:
+                        continue
+                    source = self.inbox / task["id"] / f"{index:04d}.wav"
+                    if source.is_file():
+                        pending.append((task["id"], int(task["epoch"]), index, source))
+        for task_id, epoch, index, source in pending:
+            self._enqueue_return(task_id, epoch, index, source)
+
+    def _enqueue_return(self, task_id: str, epoch: int, index: int, path: Path) -> bool:
+        with self.lock:
+            self._return_pending += 1
+        try:
+            self._return_queue.put_nowait((str(task_id), int(epoch), int(index), Path(path)))
+            return True
+        except queue.Full:
+            with self.lock:
+                self._return_pending -= 1
+            return False
+
+    def _return_async(self, task: dict, index: int, path: Path) -> dict:
+        """HTTP 上传用：只排队，不等复制/校验/入库。"""
+        if not self._return_started or self.on_result is None:
+            return self._return(task, index, path)
+        task_id = str(task.get("id") or "")
+        epoch = int(task.get("epoch") or 0)
+        if not self._enqueue_return(task_id, epoch, index, path):
+            # 队列满时退回同步：宁可这一条慢，也不能把已经收到的音频丢掉。
+            return self._return(task, index, path)
+        return {"adopted": None, "queued": True, "reason": ""}
+
+    def _return_loop(self):
+        while True:
+            task_id, epoch, index, path = self._return_queue.get()
+            try:
+                with self.lock:
+                    task = self.tasks.get(task_id)
+                    # 排队期间任务可能被取消、失败或重派到新 epoch。旧结果
+                    # 不能再装回作品，否则用户会看到上一轮的声音。
+                    if (task is None or int(task.get("epoch") or 0) != epoch
+                            or task.get("state") in (p.CANCELLED, p.FAILED)):
+                        continue
+                    snapshot = dict(task)
+                self._return(snapshot, index, path)
+            except Exception as exc:                 # noqa: BLE001 - 后台线程不能死
+                self.note(f"后台回填第 {index} 段失败：{exc.__class__.__name__}: {exc}", "warn")
+            finally:
+                self._return_queue.task_done()
+                with self.lock:
+                    self._return_pending = max(0, self._return_pending - 1)
+
     def _return(self, task: dict, index: int, path: Path) -> dict:
         """交给主端注入的回填器。它自己出错也不能让从机以为没交上（否则会重传）。"""
         if self.on_result is None:
@@ -1382,6 +1478,15 @@ class MasterHub:
             key = "adopted" if answer.get("adopted") else "skipped"
             self.stats[key] = self.stats.get(key, 0) + 1
             task = self.tasks.get(str(task.get("id") or "")) or task
+            item = next((entry for entry in (task.get("items") or [])
+                         if int(entry.get("idx", -1)) == int(index)), None)
+            receipt = (task.get("received") or {}).get(item.get("id")) if item else None
+            if receipt is not None:
+                # 让重启后的 `_resume_returns` 知道这一条已经处理过；
+                # 同时保留原因，界面上能看到为什么没装回。
+                receipt["adoption"] = "adopted" if answer.get("adopted") else "skipped"
+                if not answer.get("adopted"):
+                    receipt["adopt_reason"] = str(answer.get("reason") or "")[:500]
             if answer.get("adopted"):
                 task["adopted_count"] = int(task.get("adopted_count") or 0) + 1
             else:
@@ -1442,6 +1547,9 @@ class MasterHub:
                     "chunk": self.settings["chunk"],
                     "store": self.store.status(),
                     "returned": returned,
+                    "returner": {"started": self._return_started,
+                                 "pending": self._return_pending,
+                                 "workers": len(self._return_workers)},
                     # 只有两个键；不要为「每个计数都从哪来」再写一段。
                     # v3 的账：收了多少条、多少批只到一半、多少批过期等补传。
                     "receipts": dict(self.counters),

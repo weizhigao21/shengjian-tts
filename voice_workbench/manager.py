@@ -88,6 +88,9 @@ class Manager(BatchExecution, InferenceTelemetry):
         # 没有调用方等结果了，启动时一并清掉，避免本地工人/批量后端又捡起来。
         for job_id in self.store.hidden_job_ids(active_only=True):
             self._discard_old_jobs([job_id])
+        # 旧会话清理完再启动回填队列：否则启动瞬间会把上一次已经丢弃的
+        # 隐藏任务音频又装回作品。
+        self.handoff.hub.start_returner()
         self.runtime_report = RuntimeReport(self)
         # 自测：在同一台机器上把「入池 → 领活 → 批量推理 → 回传」跑一遍真活。
         # 它是唯一能在交付前回答「这台机器到底能不能扛 50 条」的东西。

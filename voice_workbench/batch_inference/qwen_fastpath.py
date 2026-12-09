@@ -88,16 +88,34 @@ class PredictorPath:
         if not self.graphs or self.device is None:
             return False
         if self.downgraded:
-            return self.rearm()
+            # 显存紧张时降级；但 PyTorch 的缓存块和 graph 私有池不会因为
+            # 外部 ASR 退出就自动还给驱动。不先回收就检查 free，会永远看到
+            # “显存不够”，于是这个 worker 一直停在慢循环里等重启。
+            relief = getattr(self.graphs, 'relief', None)
+            if callable(relief):
+                try:
+                    relief(self.device)
+                except Exception:
+                    pass
+            # 降级期间每批都重新量一次：外部字幕进程一退出，下一批就恢复
+            # graph，不再等 60 秒退避。
+            return self.rearm(force=True)
         return self.graphs.relief(self.device)
 
-    def rearm(self, device=None):
-        """Try the graph again once the wait has passed and the card has room."""
-        if not self.downgraded or perf_counter() < self.retry_at:
+    def rearm(self, device=None, force=False):
+        """Try the graph again once the wait has passed and the card has room.
+
+        `force=True` is used at the start of a batch while downgraded: the
+        backoff is only a guard against spending a whole batch on a full card,
+        and a cheap memory probe per batch is cheaper than staying slow after
+        the external process has already gone away.
+        """
+        if not self.downgraded or (not force and perf_counter() < self.retry_at):
             return False
         if self.graphs is None:
             return False
-        free = self.graphs._free(device or self.device)
+        probe = getattr(self.graphs, '_free', None)
+        free = probe(device or self.device) if callable(probe) else None
         if free is None or free < REARM_HEADROOM:
             # Still full: do not spend a batch finding out again.
             self.retry_at = perf_counter() + REARM_SECONDS

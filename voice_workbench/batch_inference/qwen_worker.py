@@ -223,7 +223,7 @@ class QwenEngine:
             # Both graphs are retried here, where no activations are held yet and
             # "how much room is left" means something. A downgrade lasts only as
             # long as the paging that caused it, not as long as the worker.
-            self.talker_path.rearm()
+            self.talker_path.rearm(force=True)
             self.predictor_path.progress = progress
             try:
                 wavs, rate = self.model.generate_voice_clone(text=[i["text"] for i in message["items"]],

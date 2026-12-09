@@ -304,3 +304,28 @@ def test_a_downgrade_is_retried_when_the_card_has_room(torch_stub, monkeypatch):
     assert path.rearm() is True and not path.downgraded
     assert path.status()['talker_graph_rearms'] == 1
     assert path.status()['talker_downgrades'] == 1
+
+
+def test_forced_talker_rearm_reclaims_cached_blocks_without_waiting(monkeypatch):
+    """字幕进程退出后，不能因为 60 秒退避和缓存块继续慢一整批。"""
+    import sys
+    free = [0]
+    emptied = []
+
+    def empty_cache():
+        emptied.append(1)
+        free[0] = 4 * 1024**3
+
+    monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace(
+        cuda=SimpleNamespace(mem_get_info=lambda device: (free[0], 11 * 1024**3),
+                             empty_cache=empty_cache)))
+    graphs = tg.StepGraphs()
+    graphs.entries['old'] = object()
+    assert graphs.relief('cuda') is False
+    assert emptied and len(graphs.entries) == 1       # 缓存块够用，不必丢掉图
+
+    path = tg.TalkerPath()
+    path.graphs, path.device = graphs, 'cuda'
+    path.downgraded, path.retry_at = True, 10**9
+    assert path.rearm(force=True) is True
+    assert not path.downgraded and path.rearms == 1
