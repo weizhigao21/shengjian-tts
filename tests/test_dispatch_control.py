@@ -138,6 +138,7 @@ def test_hidden_batch_claims_across_requests(tmp_path):
     assert {item["job_id"] for item in selected} == {first_job, second_job}
     assert len(selected) == 4
     assert all(item["status"] == "running" for item in selected)
+    assert store.get(second_job)["status"] == "running"
     assert all(row["status"] == "running" for row in store.get(second_job)["segments"])
 
 

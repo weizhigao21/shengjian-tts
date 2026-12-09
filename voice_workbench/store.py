@@ -430,6 +430,8 @@ class Store:
             for job_id in {item.get("job_id") or job["id"] for item in selected}:
                 self.db.execute("UPDATE jobs SET last_dispatched=? WHERE id=? AND dispatch_hidden=1",
                                 (now, job_id))
+                self.db.execute("UPDATE jobs SET status='running',updated=? WHERE id=? AND status='queued'",
+                                (now, job_id))
             return selected
 
     def finish(self, job_id, index, *, audio="", error=None, cached=False, duration=None, generation_seconds=None, inference=None):
