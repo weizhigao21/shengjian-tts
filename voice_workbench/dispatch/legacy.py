@@ -58,6 +58,12 @@ def report(hub: "MasterHub", slave: str, ident: str, state: str,
             task["run_state"] = p.COMMITTED
             task["partial"] = False
             task["done"] = task["total"]
+            # v2 没有 commit，拿不到每条的生成秒数；用「领走 → 报完成」的墙钟
+            # 时间顶上，设备卡上的「用时」才不会永远停在 0。同一批的重试各自
+            # 从新的 assigned 起算，不会把上一次的失败时间也算进来。
+            assigned = float(task.get("assigned") or 0.0)
+            if assigned:
+                hub._bump_generation(slave, seconds=max(0.0, now - assigned))
             hub.note(f"任务 {ident} 完成")
         elif state == p.FAILED:
             control.mark_failed(hub, task, slave, now, error or "从机报告失败")
@@ -113,6 +119,7 @@ def accept_result(hub: "MasterHub", slave: str, ident: str, index, data: bytes,
                                         "at": hub.clock(), "index": index}
         task["done"] = len(task["received"])
         hub.counters["received"] = hub.counters.get("received", 0) + 1
+        hub._bump_generation(slave, 1)
         # 异步回填也必须先把回执落盘：后台采纳可能比 report DONE 晚，不能
         # 让任务已经关单、账本里却没有 received。
         hub._save(task)

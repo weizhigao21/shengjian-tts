@@ -908,6 +908,25 @@ class MasterHub:
             peer["voices"] = sorted({str(voice) for voice in voices})
         return peer
 
+    def _bump_generation(self, slave: str, count: int = 0, seconds: float = 0.0):
+        """累计这台设备在本次派发里交回的段数与生成耗时。调用方已持锁。
+
+        段数在收到回执那一刻加（界面要的是「已经出了多少」），耗时只在有
+        真实数字时加：v3 的 commit 带每条的生成秒数，v2 的 report 没有它们，
+        退回「领走 → 报完成」的墙钟时间。清空池子（`reset`）或丢弃会话
+        （`clear(discard_queued=True)`）时归零——那之后就是下一次派发的账了。
+        """
+        peer = self.peers.get(str(slave or ""))
+        if peer is None:
+            return
+        stats = peer.setdefault("generation", {"generated": 0, "seconds": 0.0, "since": self.clock()})
+        stats["generated"] = int(stats.get("generated") or 0) + int(count or 0)
+        try:
+            stats["seconds"] = round(float(stats.get("seconds") or 0.0) + max(0.0, float(seconds or 0.0)), 1)
+        except (TypeError, ValueError):
+            pass
+        stats["last_at"] = self.clock()
+
     def _has_other_worker(self, task: dict, exclude: str) -> bool:
         """除当前从机之外，是否还有在线且没被这条任务吃光次数的机器。"""
         for peer in self.peers.values():
@@ -1367,6 +1386,7 @@ class MasterHub:
             task["updated"] = now
             task["lease_until"] = now + self.lease_v3
             self.counters["received"] = self.counters.get("received", 0) + 1
+            self._bump_generation(slave, 1)
             self.note(f"收回任务 {task['id']} 的第 {index} 段（{len(payload) / 1024:.0f} KB）")
             self._save(task)
             snapshot = dict(task)
@@ -1446,6 +1466,7 @@ class MasterHub:
                 "backend": "/".join(backends),
                 "committed": now,
             }
+            self._bump_generation(slave, seconds=total_seconds)
             task["updated"] = now
             self._save(task)
             return {"ok": True, "state": task["state"], "run": task["run_state"],
@@ -1700,6 +1721,7 @@ class MasterHub:
                                "max_runs": int(peer.get("max_runs") or 1),
                                "warm": peer.get("warm"),
                                "metrics": peer.get("metrics"),
+                               "generation": dict(peer.get("generation") or {}),
                                "metrics_age": (round(self.clock() - float(peer.get("metrics_at") or 0), 1)
                                                if peer.get("metrics_at") else None)}
                               for peer in self.peers.values() if peer.get("online", True)],
@@ -1807,6 +1829,9 @@ class MasterHub:
             self._restored_ids.clear()
             self.stats = {"adopted": 0, "skipped": 0}
             self.counters = {"received": 0, "duplicate": 0}
+            # 设备卡上的「已生成 / 用时」也归零：池子清空 = 下一次派发的账。
+            for peer in self.peers.values():
+                peer.pop("generation", None)
             self.events.clear()
             self.note("任务池已清空")
         return jobs

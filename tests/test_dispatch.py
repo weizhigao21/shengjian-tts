@@ -113,6 +113,25 @@ def test_result_from_a_stranger_is_refused(tmp_path):
         hub.accept_result("slave-b", task["id"], 0, data, hashlib.sha256(data).hexdigest())
 
 
+def test_a_device_reported_done_adds_its_wall_time_to_the_card(tmp_path):
+    """v2/本机路径没有 commit 秒数，用时退回「领走 → 报完成」的墙钟。"""
+    clock = Clock()
+    hub = MasterHub(tmp_path, clock=clock)
+    hub.plan("作品", "voice-1", None, ["一"], chunk=1)
+    task = hub.claim("slave-a", "STUDIO")
+    clock.advance(20)
+    data = wav_bytes()
+    hub.accept_result("slave-a", task["id"], 0, data, hashlib.sha256(data).hexdigest())
+    hub.report("slave-a", task["id"], p.DONE, done=1, total=1)
+    peer = next(item for item in hub.snapshot()["peers"] if item["id"] == "slave-a")
+    assert peer["generation"]["generated"] == 1
+    assert peer["generation"]["seconds"] == pytest.approx(20.0, abs=0.1), "墙钟从领取时刻起算"
+    # 迟到的重复上报不翻案、也不重复计时。
+    hub.report("slave-a", task["id"], p.DONE, done=1, total=1)
+    peer = next(item for item in hub.snapshot()["peers"] if item["id"] == "slave-a")
+    assert peer["generation"]["seconds"] == pytest.approx(20.0, abs=0.1)
+
+
 def test_clear_puts_running_tasks_back_so_the_next_session_continues(tmp_path):
     hub = MasterHub(tmp_path)
     hub.plan("作品", "voice-1", None, ["一"], chunk=1)

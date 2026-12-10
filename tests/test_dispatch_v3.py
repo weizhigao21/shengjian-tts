@@ -531,6 +531,54 @@ def test_nothing_hardcodes_one_text_per_task_anymore():
     assert 'body.get("chunk") or 1' not in api, "接口又把缺省兜底成 1 条"
 
 
+def test_the_device_card_can_say_what_a_device_generated(master):
+    """设备卡上的「已生成 / 用时」：按设备累计，不再只看全局的「装回 N 段」。
+
+    段数随回执落账；耗时用 commit 带回的每条生成秒数累加。清空池子后归零，
+    那是下一次派发的账。
+    """
+    import hashlib
+
+    state = master()
+    headers = enrolled(state)
+    state.hub.plan("作品", "voice-1", None, ["一", "二"], chunk=2, job="job-1")
+    run = call(state, "/dispatch/poll", {"slave": "slave-a", "protocol": 3}, headers=headers)[1]["run"]
+    assert call(state, f"/dispatch/run/{run['id']}/start", {"epoch": run["epoch"]}, headers=headers)[0] == 200
+    entries = []
+    for item in run["items"]:
+        data = wav_bytes(item["id"].encode())
+        entries.append({"id": item["id"], "seconds": 1.5})
+        call(state, f"/dispatch/run/{run['id']}/item/{item['id']}",
+             headers={**headers, "X-Epoch": str(run["epoch"]),
+                      "X-Digest": hashlib.sha256(data).hexdigest()}, raw=data)
+    call(state, f"/dispatch/run/{run['id']}/commit",
+         {"epoch": run["epoch"], "outcome": "ok", "items": entries}, headers=headers)
+    peer = next(item for item in state.hub.snapshot()["peers"] if item["id"] == "slave-a")
+    assert peer["generation"]["generated"] == 2
+    assert peer["generation"]["seconds"] == pytest.approx(3.0, abs=0.05)
+    # 清空池子：设备卡的累计跟着归零。
+    state.hub.reset()
+    peer = next(item for item in state.hub.snapshot()["peers"] if item["id"] == "slave-a")
+    assert peer["generation"] == {}
+
+
+def test_a_duplicate_upload_does_not_inflate_the_count(tmp_path):
+    """重复上传（同 sha256 重传）不算新的一段。"""
+    import hashlib
+
+    from voice_workbench.dispatch.hub import MasterHub
+    hub = MasterHub(tmp_path)
+    hub.plan("作品", "voice-1", None, ["一段"], chunk=1, job="job-1")
+    run = hub.poll("slave-a", "STUDIO", None)["run"]
+    item = run["items"][0]
+    data = wav_bytes(b"same")
+    digest = hashlib.sha256(data).hexdigest()
+    hub.upload("slave-a", run["id"], item["id"], run["epoch"], data, digest)
+    hub.upload("slave-a", run["id"], item["id"], run["epoch"], data, digest)
+    peer = next(item for item in hub.snapshot()["peers"] if item["id"] == "slave-a")
+    assert peer["generation"]["generated"] == 1
+
+
 def test_commit_records_backend_and_seconds_into_the_ledger(master):
     """回执要能回答「这批用了哪个后端、一条几秒」。
 

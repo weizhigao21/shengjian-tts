@@ -115,3 +115,50 @@ def test_device_row_spinbox_shows_and_posts_the_limit():
         assert posts == [("/handoff/device/slave-a/batch", {"batch": 6})]
     finally:
         control.timer.stop()
+
+
+def test_device_row_shows_what_the_device_generated():
+    """设备卡要能回答「这台设备已经生成了多少条、花了多久」。
+
+    用户看着全局的「装回作品 N 段」猜不出哪台机器干了多少；这里按设备把
+    累计接在状态行后面。
+    """
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PyQt6")
+    from pathlib import Path
+    from PyQt6.QtWidgets import QApplication, QWidget
+    from voice_workbench.desktop.pairing.master import MasterPanel
+    from voice_workbench.desktop.settings.common import SettingsComponents
+
+    app = QApplication.instance() or QApplication([])   # noqa: F841 - 需保持存活
+
+    class Stub(QWidget, SettingsComponents):
+        def __init__(self):
+            super().__init__()
+            self.owner = type("Owner", (), {"url": "http://127.0.0.1:1", "data_dir": Path(".")})()
+
+            def call(action, success=None, failure=None):
+                result = action(type("C", (), {"post": lambda *a, **k: None})())
+                if success is not None:
+                    success(result)
+
+            self.owner.call = call
+
+    control = MasterPanel(Stub())
+    try:
+        peers = [{"id": "slave-a", "name": "STUDIO", "state": "idle", "voices": [],
+                  "metrics": None, "metrics_age": None, "limit": {"batch": 8},
+                  "generation": {"generated": 119, "seconds": 94.0}},
+                 {"id": "slave-b", "name": "LAPTOP", "state": "idle", "voices": [],
+                  "metrics": None, "metrics_age": None, "limit": {"batch": 8},
+                  "generation": {"generated": 12, "seconds": 0.4}}]
+        control._render_peers(peers, [], [])
+        who_a = control._device_rows["slave-a"][1].text()
+        assert "已生成 119 段" in who_a and "用时 1 分 34 秒" in who_a
+        who_b = control._device_rows["slave-b"][1].text()
+        assert "已生成 12 段" in who_b, "段数照报"
+        assert "用时" not in who_b, "不足一秒不显示，免得出现「用时 0 秒」"
+        assert control._device_rows["slave-a"][1].toolTip(), "统计口径要能查到"
+    finally:
+        control.timer.stop()

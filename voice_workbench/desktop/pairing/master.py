@@ -39,6 +39,21 @@ def _size(value):
     return f"{int(value)} B"
 
 
+def _span(seconds) -> str:
+    """秒数 → 「42 秒 / 3 分 05 秒 / 1 时 02 分」。不足一秒不显示。"""
+    try:
+        seconds = max(0, int(float(seconds or 0)))
+    except (TypeError, ValueError):
+        return ""
+    if seconds < 1:
+        return ""
+    if seconds < 60:
+        return f"{seconds} 秒"
+    if seconds < 3600:
+        return f"{seconds // 60} 分 {seconds % 60:02d} 秒"
+    return f"{seconds // 3600} 时 {seconds % 3600 // 60:02d} 分"
+
+
 def _link_of(state):
     """把状态收敛成连接三态。
 
@@ -708,6 +723,15 @@ class MasterPanel(QWidget):
                 voices = peer.get("voices") or []
                 if voices:
                     line += f"（{len(voices)} 个音色）"
+            # 这台设备在本次派发里交回的段数与生成耗时：干了多少一目了然，
+            # 不用再去「装回作品 N 段」那一行里替每台机器分账。
+            stats = peer.get("generation") or {}
+            generated = int(stats.get("generated") or 0)
+            if generated:
+                line += f" · 已生成 {generated} 段"
+                span = _span(stats.get("seconds"))
+                if span:
+                    line += f" · 用时 {span}"
             if pid not in self._device_rows:
                 row = QWidget()
                 layout = QVBoxLayout(row)
@@ -715,6 +739,10 @@ class MasterPanel(QWidget):
                 layout.setSpacing(2)
                 who_label = label("", "")
                 who_label.setWordWrap(True)
+                who_label.setToolTip(
+                    "「已生成 / 用时」是这台设备在本次派发里交回的音频累计："
+                    "从最近一次清空池子（或丢弃会话）算起；用时是各批生成耗时的累加，"
+                    "不含排队等待与回传。")
                 metrics_label = label("", "hint")
                 metrics_label.setWordWrap(True)
                 # 「每批 N 条」：这台设备一次处理几条（影响批量推理的合批上限）。
