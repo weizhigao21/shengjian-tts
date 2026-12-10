@@ -135,6 +135,10 @@ class Store:
             -- 音频归属反查（谁还在引用这个 wav）以前每问一次扫一遍全表：93k 行
             -- 实测 0.7 秒，一轮过期清理要问几千次。这条索引把它变成一次索引查找。
             CREATE INDEX IF NOT EXISTS segments_audio ON segments(audio, audio_storage);
+            -- 作品列表（/workflow/records）按 created 倒序取 200 条，以前是
+            -- 94k 行全表 + 临时排序，实测 1.38 秒，开着工作流时每次刷新都按一次
+            -- 库锁。有了这条索引，SQLite 从最新一条倒着走，命中 200 条就停：9.8 ms。
+            CREATE INDEX IF NOT EXISTS workflow_segments_created ON segments(created);
             CREATE UNIQUE INDEX IF NOT EXISTS jobs_request_id ON jobs(request_id) WHERE request_id IS NOT NULL;
         """)
 
@@ -863,25 +867,47 @@ class Store:
         with self.lock, self.db:
             self.db.execute("DELETE FROM cache WHERE path=?", (str(self.root / "audio" / filename),))
 
+    # 交付/查询临时音频只读这几列。`SELECT s.*` 会把每行的 voice/provenance/
+    # inference 三个几 KB 的 JSON 一起搬出来——在本机 356 MB 的库里，光这一步
+    # 就让「查一条」变成一次全表读。
+    WORKFLOW_AUDIO_COLUMNS = ("s.job_id", "s.idx", "s.audio", "s.audio_storage",
+                              "s.delivery_ack", "s.audio_expires")
+
     def workflow_audio_records(self, *, filename=None, job_id=None, generation=None, expired=False):
+        """临时音频台账。WHERE 必须按实际传参拼，绝不能写成 `? IS NULL OR col=?`。
+
+        每一段音频被交付时都会走这里两次（`lookup` 读、`delivered` 收尾），而它
+        全程握着 `self.lock`。旧写法为了「一条 SQL 兼顾所有组合」用 `? IS NULL OR
+        s.audio=?` 判空，SQLite 的优化器因此放弃 `segments_audio(audio,
+        audio_storage)`，退化成 SCAN segments：本机 94k 行、356 MB 实测 **单次
+        0.99 秒**。于是调度线程连 `cache_get` 都抢不到锁，一批 7 条要 14 秒
+        （模型只占 4.6 秒），GPU 利用率 25%、功耗 70 W —— 批量引擎看起来慢了好几倍，
+        实际是交付路径把库锁按住了。按传参直查后同一问题 0.2 ms，走索引。
+        """
+        columns = ", ".join(self.WORKFLOW_AUDIO_COLUMNS)
+        where = ["j.record_only=1", "s.audio_deleted=0", "s.audio IS NOT NULL", "s.audio!=''"]
+        params: list = []
+        if expired:
+            # 过期清扫只认「有到期时间且已到期」的行；索引 workflow_audio_expiry
+            # 近乎唯一，这一支本来就快。
+            where.append("s.audio_expires>0")
+            where.append("s.audio_expires<=?")
+            params.append(time.time())
+        if filename is not None:
+            where.append("s.audio=?")
+            params.append(str(filename))
+        if job_id is not None:
+            where.append("s.job_id=?")
+            params.append(str(job_id))
+        if generation is not None:
+            where.append("s.generation=?")
+            params.append(int(generation))
+        # 不给参数时（只有 history_cleanup 会这么问）仍是全表一遍，但那是用户
+        # 主动点「清理」时才走的一次性动作，且清理前已经确认引擎空闲。
+        sql = (f"SELECT {columns} FROM segments s JOIN jobs j ON j.id=s.job_id "
+               f"WHERE {' AND '.join(where)}")
         with self.lock:
-            if expired:
-                # The expired sweep runs under the manager lock once a minute, so
-                # its query must not scan. Written as `(?=0 OR audio_expires<=?)`
-                # the optimiser cannot use workflow_audio_expiry and reads every
-                # row: measured 363 ms of lock-held time on a 57k-row library.
-                # Split out, the same question costs 0.01 ms -- only a handful of
-                # rows ever carry an expiry, so the index is close to unique.
-                rows = self.db.execute("""SELECT s.* FROM segments s JOIN jobs j ON j.id=s.job_id
-                    WHERE j.record_only=1 AND s.audio_deleted=0 AND s.audio IS NOT NULL AND s.audio!=''
-                    AND s.audio_expires>0 AND s.audio_expires<=?""", (time.time(),))
-                return [dict(r) for r in rows]
-            rows = self.db.execute("""SELECT s.* FROM segments s JOIN jobs j ON j.id=s.job_id
-                WHERE j.record_only=1 AND s.audio_deleted=0 AND s.audio IS NOT NULL AND s.audio!=''
-                AND (? IS NULL OR s.audio=?) AND (? IS NULL OR s.job_id=?)
-                AND (? IS NULL OR s.generation=?)""",
-                (filename, filename, job_id, job_id, generation, generation))
-            return [dict(r) for r in rows]
+            return [dict(r) for r in self.db.execute(sql, params)]
 
     def audio_references(self, filename, storage):
         with self.lock:
