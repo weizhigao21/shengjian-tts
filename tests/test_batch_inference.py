@@ -743,7 +743,8 @@ def test_batch_limits_and_idle_release_keep_model_residency_bounded(batch_manage
     assert [len(call['items']) for call in probe.calls] == [2, 1]
     # Idle: the weights go back to the card first, the interpreter stays -- it is
     # the interpreter, not the weights, that costs the next job its first minute.
-    probe.last_used -= 400
+    # 200 秒落在「空闲阈值 120」和「空闲 + 进程宽限」之间：先交还权重，还不结束进程。
+    probe.last_used -= 200
     manager.batch.expire()
     assert probe.unloads == 1 and probe.process is not None and not probe.loaded
     manager.batch.expire()
@@ -804,6 +805,71 @@ def test_an_idle_worker_gives_the_weights_back_and_keeps_its_interpreter(tmp_pat
         assert process.process is None
     finally:
         process.interrupt()
+
+
+def test_unloading_states_what_the_card_still_holds(tmp_path):
+    """卸载不能只是丢引用：回一句占用，日志里也留一行，卡还不还在数据上说话。
+
+    现场：119 段跑完，卸载后 `nvidia-smi` 仍显示 4.4 GB（约等于权重），一次卸载
+    只还回来 0.8 GB，而进程要留一小时才消失。
+    """
+    from voice_workbench.batch_inference.qwen_worker import QwenEngine
+    engine = QwenEngine()
+    engine.model = SimpleNamespace()
+    engine.predictor_path = engine.talker_path = SimpleNamespace()
+    engine.prompts['k'] = object()
+
+    result = engine.unload()
+    assert result['ok'] and result['unloaded']
+    assert engine.model is None and engine.talker_path is None and not engine.prompts
+    # 没有 CUDA 的机器上给空字典，但不许把卸载本身弄失败。
+    assert 'memory' in result
+    assert engine.unload()['unloaded'] is False, '权重只交还一次'
+
+
+def test_the_interpreter_does_not_outlive_the_job_by_an_hour():
+    """收工的机器不该被空转的解释器按住 4~5 GB 卡片内存一小时。"""
+    assert PROCESS_GRACE <= 300, PROCESS_GRACE
+
+
+def test_unloading_clears_the_cublas_workspace_before_asking_for_the_blocks(monkeypatch):
+    """现场量到的那 3.6 GB 不是权重，是 cuBLAS 工作区别住的一整段。
+
+    卸载后活着的张量只剩 30 MB，分配器却还占着 3680 MiB 一整段——段里压着一块
+    8 MiB 工作区，`empty_cache` 只在整段空闲时才还段。所以顺序是硬要求：先点名
+    放掉工作区，再交缓存块；反过来做，那一大段仍然被别着。
+    """
+    calls = []
+    cuda = SimpleNamespace(synchronize=lambda *a, **k: calls.append('synchronize'),
+                           empty_cache=lambda: calls.append('empty_cache'),
+                           ipc_collect=lambda: calls.append('ipc_collect'),
+                           memory_allocated=lambda: 0, memory_reserved=lambda: 0)
+    internal = SimpleNamespace(_cuda_clearCublasWorkspaces=lambda: calls.append('workspaces'))
+    fake = SimpleNamespace(cuda=cuda, _C=internal)
+    monkeypatch.setitem(sys.modules, 'torch', fake)
+
+    engine = QwenEngine()
+    engine.model = SimpleNamespace()
+    assert engine.unload()['unloaded'] is True
+    assert 'workspaces' in calls, '不退工作区，那 3.6 GB 会一直跟着进程'
+    assert calls.index('workspaces') < calls.index('empty_cache')
+    assert calls.index('synchronize') < calls.index('empty_cache')
+
+
+def test_the_unload_reply_reaches_status_without_waiting_for_the_next_batch(tmp_path):
+    """回执落在两批之间时不能一直躺着，否则界面永远显示 memory={}。
+
+    `collect` 只在一批的等待期内读管道；这里补的是空闲期的读法，且只吃卸载
+    回执，别的回执（含「进程已退出」哨兵）原样留队列。
+    """
+    process = BatchProcess(tmp_path)
+    process.answers = queue.Queue()
+    process.answers.put({'ok': True, 'unloaded': True, 'memory': {'allocated': 1, 'reserved': 2}})
+    process.answers.put({'ok': False, 'message': '批量后端进程已退出'})
+    process.drain()
+    assert process.memory == {'allocated': 1, 'reserved': 2}
+    assert process.answers.qsize() == 1
+    assert process.answers.get_nowait()['message'] == '批量后端进程已退出'
 
 
 def test_missing_queued_reference_does_not_crash_scheduler(batch_manager):

@@ -119,6 +119,20 @@ class QwenEngine:
         except Exception as exc:
             self.prompt_error = f'{type(exc).__name__}: {exc}'
 
+    def memory(self):
+        """本进程在这张卡上还占着多少。
+
+        `allocated` 是活着的张量，`reserved` 连 torch 缓存块一起算。两者分开看，
+        才知道卸载后卡没还回来是「还有引用」还是「块没收回去」。
+        """
+        try:
+            import torch
+            torch.cuda.synchronize()
+            return {"allocated": int(torch.cuda.memory_allocated()),
+                    "reserved": int(torch.cuda.memory_reserved())}
+        except Exception:
+            return {}
+
     def unload(self):
         """Free the weights and keep the interpreter with its loaded libraries.
 
@@ -126,9 +140,17 @@ class QwenEngine:
         read a request at all, then 5-8 s loading weights. Between two jobs only
         the second half is worth paying again, so an idle worker drops the model
         and the CUDA blocks it holds and stays resident for the next batch.
+
+        只丢引用是不够的。现场量到卸载后活着的张量只剩 30 MB，可分配器还占着
+        3.6 GB——一整段 3680 MiB 的大段里只压着 8 MiB 活着的块，`empty_cache`
+        只在整段空闲时才把段还给驱动，所以那 3.6 GB 一直跟着进程。压着它的是
+        cuBLAS 的工作区：torch 把它当长期分配攥在 C++ 里，Python 侧看不见，只能
+        点名 `_cuda_clearCublasWorkspaces`。这一步做完再 `empty_cache`，实测
+        reserved 3.64 GB → 0.00 GB、驱动空闲 6.14 → 9.78 GB，卡是真的还回去了。
         """
         if self.model is None:
-            return {"ok": True, "unloaded": False}
+            return {"ok": True, "unloaded": False, "memory": self.memory()}
+        before = self.memory()
         self.model = None
         self.prompts.clear()
         # The fast paths hold the modules they patched; keeping them would keep
@@ -137,13 +159,24 @@ class QwenEngine:
         try:
             import gc
             import torch
+            for _ in range(2):
+                gc.collect()
+            torch.cuda.synchronize()
+            # 先放工作区，再交缓存块：反过来做，那一大段仍然被 8 MiB 别着。
+            workspaces = getattr(torch._C, '_cuda_clearCublasWorkspaces', None)
+            if workspaces is not None:
+                workspaces()
+            torch.cuda.empty_cache()
+            ipc = getattr(torch.cuda, 'ipc_collect', None)
+            if ipc:
+                ipc()
             gc.collect()
-            empty = getattr(torch.cuda, 'empty_cache', None)
-            if empty:
-                empty()
-        except Exception:
-            pass
-        return {"ok": True, "unloaded": True}
+            torch.cuda.empty_cache()
+        except Exception as exc:      # noqa: BLE001 - 释放失败不能连累下一次请求
+            print(f'[unload] 释放失败 {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
+        after = self.memory()
+        print('[unload] ' + json.dumps({"before": before, "after": after}), file=sys.stderr, flush=True)
+        return {"ok": True, "unloaded": True, "memory": after}
 
     def run(self, message, progress=None):
         entered = time.perf_counter()

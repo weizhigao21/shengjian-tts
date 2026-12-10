@@ -141,6 +141,9 @@ class BatchBackend:
                 # a minute. Reported apart from "loaded" so the two are not
                 # confused in the status line.
                 "resident": alive,
+                # 空闲卸载后 worker 自己报回的占用。交还干净时这里只剩 CUDA
+                # context；reserved 还挂着几个 GB，说明这块卡没交回去。
+                "memory": dict(getattr(self.process, "memory", None) or {}),
                 "last_result": self.last_result, "adaptive": self.adaptive.status()}
         if not compact:
             result.update(settings=self.settings.model_dump(), versions=self.versions,

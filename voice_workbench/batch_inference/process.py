@@ -18,10 +18,12 @@ STALL_SECONDS = 90
 # the process costs 8-50 s of interpreter and library import; loading the weights
 # costs 5-8 s. Throwing both away at the first idle minute threw away the
 # expensive half, so the process outlives the model by this much.
-# Since the interpreter is cheap to keep and expensive to rebuild, keep it
-# resident across a subtitle-extraction gap. The weights are still released
-# after the short idle timeout so ASR can have the VRAM.
-PROCESS_GRACE = 3600
+#
+# 这里从一小时收到三分钟：显存是用户能直接看到的东西。字幕/配音连续跑时批与批
+# 之间只隔几秒，三分钟足够保住「换个作品接着干」的导入开销；而一台已经收工的电
+# 脑不该被一个空转的解释器按住 4~5 GB 卡片内存一小时。现场：卸载后卡上仍留着
+# 4.4 GB（worker 的 CUDA 缓存池），一小时后才随进程消失。
+PROCESS_GRACE = 180
 
 
 def batch_budget(timeout, loaded=True):
@@ -62,6 +64,9 @@ class BatchProcess:
         self.first_request = True
         self.lock = threading.RLock()
         self.last_used = time.monotonic()
+        # 最近一次卸载后 worker 自己报回的占用（allocated/reserved）。空值表示
+        # 还没卸载过，或者这个 worker 版本不回这两个数。
+        self.memory = {}
 
     @staticmethod
     def read(process, answers):
@@ -104,6 +109,7 @@ class BatchProcess:
             self.key = signature
             self.unloaded = False
             self.first_request = True
+            self.memory = {}
             self.answers = queue.Queue()
             threading.Thread(target=self.read, args=(self.process, self.answers), daemon=True).start()
             return self.process, self.answers
@@ -175,6 +181,8 @@ class BatchProcess:
                     continue
                 if answer.get("unloaded") is not None:
                     # The rest request shares this pipe; its reply is never a batch.
+                    # It is the only place the worker states what it still holds.
+                    self.memory = answer.get("memory") or self.memory
                     continue
                 if not answer.get("ok"):
                     error = VoiceError("BATCH_BACKEND_FAILED", answer.get("message", "批量推理失败"), stage="批量推理")
@@ -183,6 +191,8 @@ class BatchProcess:
                 self.last_used = time.monotonic()
                 self.loaded = True
                 self.unloaded = False
+                # 权重又装回来了，上一轮卸载量到的 0/0 不再代表现状。
+                self.memory = {}
                 self.first_request = False
                 # Account for the whole round trip, not just the part the worker
                 # can see: a batch that "took 5.5 s" while the model reported 4.5
@@ -232,6 +242,29 @@ class BatchProcess:
             raise VoiceError("CANCELLED", "任务已取消")
         return self.collect(self.submit(settings, signature, payload, force=True), cancelled, timeout)
 
+    def drain(self):
+        """把队列里已经到达的非批次回执收掉。
+
+        `collect` 只在一批的等待期内读管道，卸载回执落在两批之间，就一直躺在
+        队列里，于是 `status()` 永远报 `memory={}`——明明 worker 已经量好了
+        「交回多少」，界面却看不见。这里只在空闲时读，忙的时候一律留给
+        `collect`，管道深度为 1 的约束不变。
+        """
+        answers = getattr(self, "answers", None)
+        kept = []
+        while answers is not None:
+            try:
+                answer = answers.get_nowait()
+            except queue.Empty:
+                break
+            if answer.get("unloaded") is not None:
+                self.memory = answer.get("memory") or self.memory
+            else:
+                kept.append(answer)
+        # 别的回执（包括「进程已退出」的哨兵）原样放回去，顺序不变。
+        for answer in kept:
+            answers.put(answer)
+
     def release(self, idle, unload_after):
         """Rest in two steps: drop the weights, then the process.
 
@@ -242,8 +275,12 @@ class BatchProcess:
         """
         with self.lock:
             process = self.process
-            if self.busy or process is None or process.poll() is not None:
+            if process is None or process.poll() is not None:
                 return False
+            if self.busy:
+                return False
+            # 上一轮的卸载回执（含它量到的占用）在这里落地，界面才有真数。
+            self.drain()
             if idle >= unload_after + PROCESS_GRACE:
                 self.interrupt()
                 return True
