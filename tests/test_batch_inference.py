@@ -553,6 +553,41 @@ def test_real_worker_ipc_is_persistent_and_cancellable_without_torch(tmp_path, m
         process.interrupt()
 
 
+def test_real_worker_keeps_one_unanswered_request_in_the_pipe(tmp_path, monkeypatch):
+    """拆成 submit/collect 之后，配对关系仍然靠「一次只挂一条」维持。
+
+    worker 按写入顺序吐结果：只要同一时刻不超过一条未回请求，谁写谁收就不会
+    错配，所以协议不用加序号——但这条纪律必须由 `submit` 守住。
+    """
+    folder = tmp_path / 'voice_workbench/batch_inference'
+    folder.mkdir(parents=True)
+    (folder / 'qwen_worker.py').write_text(
+        "import sys,json,time\n"
+        "for line in sys.stdin:\n"
+        "    p=json.loads(line)\n"
+        "    time.sleep(.3)\n"
+        "    print(json.dumps({'ok':True,'count':len(p.get('items') or []),'tag':p.get('tag')}),flush=True)\n",
+        encoding='utf-8')
+    monkeypatch.setattr('voice_workbench.batch_inference.process.resource_root', lambda: tmp_path)
+    process = BatchProcess(tmp_path)
+    settings = BatchSettings(python=sys.executable)
+    event = threading.Event()
+    try:
+        handle = process.submit(settings, 'one', {"tag": 1, "items": [{"text": "一"}]})
+        assert handle is not None and process.busy is True
+        assert process.submit(settings, 'one', {"tag": 2, "items": []}) is None, "上一条没收，不许再写"
+        answer = process.collect(handle, event, 5)
+        assert answer['tag'] == 1 and answer['count'] == 1
+        assert process.busy is False
+        second = process.submit(settings, 'one', {"tag": 3, "items": [{"text": "二"}, {"text": "三"}]})
+        assert second is not None
+        assert process.collect(second, event, 5)['count'] == 2
+        # 老接口没被拆坏：写了就等，结果照样对上。
+        assert process.generate(settings, 'one', {"tag": 4, "items": []}, event, 5)['count'] == 0
+    finally:
+        process.interrupt()
+
+
 def test_a_job_with_rows_still_waiting_keeps_the_batch_worker_resident(batch_manager, monkeypatch):
     """Unloading between two batches of one job turned every later batch cold."""
     manager, native, probe = batch_manager

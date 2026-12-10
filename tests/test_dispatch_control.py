@@ -238,6 +238,9 @@ def test_local_retry_after_a_discard_is_not_held_again(tmp_path):
     hub.plan("作品", "voice-1", None, [{"idx": 1, "text": "一"}], job=job)
     task = hub.claim("slave-a", "A")
     hub.cancel_task(task["id"])
+    # Windows 的 time.time() 约 15.6ms 一跳：撤销与本机重试落在同一跳时，
+    # 「晚于撤销」会变成「等于撤销」，判据就只是在掷硬币。拉开一个跳再往下走。
+    time.sleep(0.05)
     # 归还本地（清空池子 / 继续生成 / 重试 都算一次本地请求）
     store.pause_segments(job, [1], True)
     store.pause_segments(job, [1], False)

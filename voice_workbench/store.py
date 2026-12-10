@@ -132,6 +132,9 @@ class Store:
             CREATE INDEX IF NOT EXISTS queued_segments ON segments(status,job_id,idx);
             CREATE INDEX IF NOT EXISTS generation_segments ON segments(job_id,generation);
             CREATE INDEX IF NOT EXISTS workflow_audio_expiry ON segments(audio_expires);
+            -- 音频归属反查（谁还在引用这个 wav）以前每问一次扫一遍全表：93k 行
+            -- 实测 0.7 秒，一轮过期清理要问几千次。这条索引把它变成一次索引查找。
+            CREATE INDEX IF NOT EXISTS segments_audio ON segments(audio, audio_storage);
             CREATE UNIQUE INDEX IF NOT EXISTS jobs_request_id ON jobs(request_id) WHERE request_id IS NOT NULL;
         """)
 
@@ -544,6 +547,33 @@ class Store:
                             (time.time(), job_id, index))
             self._refresh(job_id)
 
+    def running_rows(self, pairs, generations=None):
+        """预取批交给 GPU 之前的复查：返回这些行里仍然可以开算的部分。
+
+        被取消（状态变了）、被暂停（queue_paused）、或者换了 Generation 的行都不
+        算数。预取和真正开算之间隔着几秒，用户随时可能在这几秒里动手，所以宁可
+        整批退回队列重领，也不让一段文本被算两遍或算在已经取消的作品上。
+        """
+        wanted = {(str(job), int(idx)) for job, idx in (pairs or ()) if str(job)}
+        if not wanted:
+            return set()
+        allowed = {int(value or 0) for value in (generations or set())}
+        found = set()
+        with self.lock:
+            jobs = sorted({job for job, _ in wanted})
+            for start in range(0, len(jobs), 50):
+                chunk = jobs[start:start + 50]
+                marks = ",".join("?" * len(chunk))
+                rows = self.db.execute(
+                    f"""SELECT job_id, idx, generation FROM segments
+                        WHERE status='running' AND queue_paused=0 AND job_id IN ({marks})""",
+                    chunk).fetchall()
+                for row in rows:
+                    key = (str(row["job_id"]), int(row["idx"]))
+                    if key in wanted and (not allowed or int(row["generation"] or 0) in allowed):
+                        found.add(key)
+        return found
+
     def pause_generation(self, job_id, generation, paused, keep_paused=None, reason="manual"):
         """暂停/恢复一整代。
 
@@ -857,6 +887,30 @@ class Store:
         with self.lock:
             return {f"{r[0]}:{r[1]}" for r in self.db.execute("""SELECT job_id,idx FROM segments
                 WHERE audio=? AND audio_storage=? AND audio_deleted=0""", (filename, storage))}
+
+    def audio_reference_groups(self, pairs):
+        """一次问完一批音频各自还被哪些段引用：`{(audio, storage): {job:idx}}`。
+
+        为什么要批量：过期清理是按组判断「最后一个持有者」的，逐条问就是每组
+        一次全表扫描（本机 93k 行实测 0.7 秒/组，一轮 3540 组要把调度锁占住
+        四十分钟，界面只剩「连接服务失败: timed out」）。按名字分组做 IN 查询，
+        同样的问题一次问完。
+        """
+        wanted = {(str(audio), str(storage)) for audio, storage in (pairs or ()) if audio}
+        found = {key: set() for key in wanted}
+        names = sorted({audio for audio, _ in wanted})
+        for start in range(0, len(names), 900):
+            chunk = names[start:start + 900]
+            marks = ",".join("?" * len(chunk))
+            with self.lock:
+                rows = self.db.execute(
+                    f"""SELECT audio, audio_storage, job_id, idx FROM segments
+                        WHERE audio IN ({marks}) AND audio_deleted=0""", chunk).fetchall()
+            for row in rows:
+                key = (str(row["audio"]), str(row["audio_storage"]))
+                if key in found:
+                    found[key].add(f"{row['job_id']}:{row['idx']}")
+        return found
 
     def reference_stamp(self):
         """Cheap change stamp for `reference_audio_paths`'s voice scan.

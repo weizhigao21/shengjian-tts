@@ -118,6 +118,10 @@ class Manager(BatchExecution, InferenceTelemetry):
         # 遗留判定会把 recover 出来的段认成待处理，跑两遍等于来回改标记。
         self.thread = threading.Thread(target=self._work, name="voice-queue", daemon=True)
         self.thread.start()
+        # 预取线程跟着队列线程一起起：只有队列在跑，预取才有意义。
+        pipeline = self._pipeline()
+        if pipeline is not None:
+            pipeline.start()
         self.batch.setup.ensure_scan()
 
     def submit(self, title, model_name, segments, overrides=None, job_id=None, script=None, workflow_key=None,
@@ -488,6 +492,11 @@ class Manager(BatchExecution, InferenceTelemetry):
                      "performance_notice": self.performance_notice,
                      **self.execution_snapshot()}
         state["inference"] = self.batch.status(compact=True)
+        # 预取线程备好下一批没有、为什么没备成，出问题时只能从这儿看。
+        # 替身对象（测试里的假 batch）没有这一项，缺了就算了，别把健康检查带崩。
+        pipeline = getattr(self.batch, "pipeline", None)
+        if pipeline is not None:
+            state["inference"]["pipeline"] = pipeline.snapshot()
         if hasattr(self, "benchmark"):
             state["inference_benchmark"] = self.benchmark.status(compact=True)
         state["performance"] = self.config.performance()
@@ -651,11 +660,16 @@ class Manager(BatchExecution, InferenceTelemetry):
             next_cleanup = time.monotonic()
             while not self.stopping.is_set():
                 submitted = False
+                if time.monotonic() >= next_cleanup:
+                    # 过期音频清理搬到调度锁外面做：`release` 要在锁外 unlink，
+                    # 而这里如果还压着 `self.lock`，那把锁就是递归的、根本放不掉。
+                    # 本机积压 3540 条过期临时音频时，一轮清理能把 /health、批量
+                    # 交接一起卡住几十分钟（界面表现就是「连接服务失败: timed out」）。
+                    # 剩余很多时 5 秒后再来一轮，平时一分钟一次。
+                    answer = self.workflow_audio.expired()
+                    next_cleanup = time.monotonic() + (5 if answer.get("more") else 60)
                 with self.lock:
                     if not self.stopping.is_set() and not self.editing_busy:
-                        if time.monotonic() >= next_cleanup:
-                            self.workflow_audio.expired()
-                            next_cleanup = time.monotonic() + 60
                         cohort = next(iter(self.active.values()), None)
                         if self.batch_idle():
                             self.batch.expire()
@@ -663,6 +677,26 @@ class Manager(BatchExecution, InferenceTelemetry):
                         if cohort and cohort["job_id"] in self.serial_jobs:
                             capacity = 1
                         if len(self.active) < capacity:
+                            # 空闲时先接手预取批：它已经标成 running，不接就没人
+                            # 执行，段会一直挂在「生成中」。接手前照例复查一遍，
+                            # 取消/暂停/换代的批直接归还队列，跟批道同一套判据。
+                            pipeline = self._pipeline()
+                            pending = pipeline.peek() if pipeline is not None and cohort is None else None
+                            if pending is not None:
+                                if self._prefetch_still_valid(pending):
+                                    pipeline.take()
+                                    row = pending["items"][0]
+                                    self.active[0] = {"job_id": pending["job"]["id"], "index": row["idx"],
+                                        "jobs": sorted({str(i.get("job_id") or pending["job"]["id"])
+                                                         for i in pending["items"]}),
+                                        "generation": row["generation"], "capacity": 1,
+                                        "cancelled": pending["cancelled"], "batch": True,
+                                        "indices": [i["idx"] for i in pending["items"]]}
+                                    self.current = (pending["job"]["id"], row["idx"])
+                                    pool.submit(self._execute_batch, 0, pending["job"],
+                                                pending["items"], pending["cancelled"], pending)
+                                    continue
+                                pipeline.discard(pending, 'idle-adopt')
                             task = self.store.next(cohort["job_id"] if cohort else None,
                                                    admitted=lambda j, s: len(self.active) < self._capacity(j, s))
                             if task:
@@ -695,6 +729,65 @@ class Manager(BatchExecution, InferenceTelemetry):
                 if not submitted:
                     self.wake.wait(.1)
                     self.wake.clear()
+
+    def prefetch_batch(self):
+        """预取线程的领活：显卡正在算这批时，把下一批先领好、载荷先备齐。
+
+        认领口径和 `_work` 里的合批完全一样（同一个 `store.next` + `batch.select`），
+        区别只有两点：不看槽位容量（槽位此时必然被在跑的那批占着），以及备完不开算，
+        等批线程收完上一批的瞬间亲手写进管道。任何一环对不上就把行放回队列，让
+        `_work` 按老路重新领——预取是加速器，不是第二条真相。
+        """
+        if self.stopping.is_set() or self.editing_busy or self.batches_draining:
+            return None
+        # 进程只认「写了就等」的接口时，预取没有任何收益：领了活也交不进管道。
+        process = self.batch.process
+        if not all(callable(getattr(process, name, None)) for name in ("submit", "collect")):
+            return None
+        with self.lock:
+            if not any(a.get("batch") for a in self.active.values()):
+                return None
+        batch_backend = self.batch
+
+        def admissible(job, item):
+            # 认领之前先排除明显不能合批的头一行：store.next 一旦放行就把行标成
+            # running，预取线程没有执行权，标错了只能靠自己收尾，不如不标。
+            if item.get("inference_mode") == "native":
+                return False
+            if (job["id"], item["generation"]) in batch_backend.failures:
+                return False
+            return not batch_backend.reason and not batch_backend.setup.busy
+
+        task = self.store.next(None, admitted=admissible)
+        if not task:
+            return None
+        job, item = task
+        if job["id"] in self.serial_jobs:
+            self.store.requeue(job["id"], item["idx"])
+            return None
+        rows = batch_backend.select(self.store, job, item)
+        if not rows:
+            self.store.requeue(job["id"], item["idx"])
+            return None
+        prepared = None
+        try:
+            prepared = self._prepare_batch(job, rows, threading.Event())
+        except Exception:
+            prepared = None
+        # 纯缓存命中的批没有 GPU 时间可重叠，占着流水线只会挡后面的真活。
+        if prepared is None or prepared["cached_all"]:
+            self.requeue_batch({"job": job, "items": rows})
+            return None
+        return prepared
+
+    def requeue_batch(self, prepared):
+        """把一批预取段放回队列。`requeue` 只认 running，取消掉的不会复活。"""
+        job = prepared.get("job") or {}
+        for item in prepared.get("items") or []:
+            try:
+                self.store.requeue(str(item.get("job_id") or job.get("id") or ""), item["idx"])
+            except (OSError, ValueError):
+                pass
 
     def _execute(self, slot, job, item, cancelled, capacity):
         job_id, index = job["id"], item["idx"]
@@ -812,6 +905,10 @@ class Manager(BatchExecution, InferenceTelemetry):
             self.stopping.set()
             for active in self.active.values():
                 active["cancelled"].set()
+            pipeline = getattr(self.batch, "pipeline", None) if hasattr(self, "batch") else None
+            if pipeline is not None:
+                pipeline.stop()
+                pipeline.drain()
             self.release_runners()
             self.wake.set()
         self.batch.setup.close()

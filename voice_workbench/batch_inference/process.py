@@ -108,9 +108,15 @@ class BatchProcess:
             threading.Thread(target=self.read, args=(self.process, self.answers), daemon=True).start()
             return self.process, self.answers
 
-    def generate(self, settings, signature, payload, cancelled, timeout):
-        if cancelled.is_set():
-            raise VoiceError("CANCELLED", "任务已取消")
+    def submit(self, settings, signature, payload, force=False):
+        """把一条批量请求写进管道，不等结果。
+
+        流水线深度固定为 1：调用方必须在写入下一条之前收走这一条的答案，否则
+        worker 按顺序吐出的结果会和请求错配。管道上已经挂着一条未回请求时返回
+        None，让调用方退回「写了就等」的串行路径，而不是抢同一根管道。
+        """
+        if self.busy and not force:
+            return None
         # Two different clocks bound this call: `batch_seconds` in the caller is
         # measured with perf_counter from before start(), `roundtrip_seconds` with
         # monotonic from after it. The difference kept showing up as a second or
@@ -121,21 +127,40 @@ class BatchProcess:
         # Read before the request goes out: the interpreter cost belongs to the
         # first batch this process ever runs, and to nothing after that.
         first = self.first_request
-        items = payload.get("items") or []
-        started, frames = time.monotonic(), 0
-        ceiling = started + timeout
-        deadline = started + batch_budget(timeout, self.loaded)
-        stall = batch_stall(timeout)
         with self.lock:
             # Held only for the flag: an idle release must never write to the
             # same pipe a batch is about to use.
+            queued = self.busy
             self.busy = True
+        if queued and not force:
+            # 另一条道刚抢先写了请求，这条不能进管道，否则两条未回请求会错配。
+            with self.lock:
+                self.busy = False
+            return None
         try:
             # `root` rides along so the worker can keep its voice-prompt cache
             # beside the rest of the data instead of guessing at a location.
             process.stdin.write(json.dumps({"settings": settings.model_dump(), "root": str(self.root),
                                             **payload}, ensure_ascii=False) + "\n")
             process.stdin.flush()
+        except BaseException:
+            self.interrupt()
+            with self.lock:
+                self.busy = False
+            raise
+        return {"process": process, "answers": answers, "first": first, "entered": entered,
+                "after_start": after_start, "started": time.monotonic(),
+                "items": payload.get("items") or []}
+
+    def collect(self, handle, cancelled, timeout):
+        """收走 `submit` 写进去的那一批结果；判定口径与串行路径逐字相同。"""
+        answers, entered, after_start = handle["answers"], handle["entered"], handle["after_start"]
+        first, items = handle["first"], handle["items"]
+        started, frames = handle["started"], 0
+        ceiling = started + timeout
+        deadline = started + batch_budget(timeout, self.loaded)
+        stall = batch_stall(timeout)
+        try:
             while time.monotonic() < deadline:
                 if cancelled.is_set():
                     raise VoiceError("CANCELLED", "任务已取消")
@@ -196,6 +221,16 @@ class BatchProcess:
         finally:
             with self.lock:
                 self.busy = False
+
+    def generate(self, settings, signature, payload, cancelled, timeout):
+        """写了就等：`submit` + `collect` 的串行包装。
+
+        拆分段之前只有这一条路，测试替身也只实现它；流水线拿不到写入权时
+        同样退回到这里，所以最坏情况就是上一版的行为。
+        """
+        if cancelled.is_set():
+            raise VoiceError("CANCELLED", "任务已取消")
+        return self.collect(self.submit(settings, signature, payload, force=True), cancelled, timeout)
 
     def release(self, idle, unload_after):
         """Rest in two steps: drop the weights, then the process.

@@ -28,6 +28,9 @@ class BatchBackend:
         self.reason, self.versions = self.diagnose()
         from .provisioning import BatchSetup
         self.setup = BatchSetup(self)
+        # 流水线预取：显卡在算这一批时，把下一批先领好、载荷先备齐。
+        from .pipeline import BatchPipeline
+        self.pipeline = BatchPipeline(manager)
 
     def diagnose(self, settings=None):
         settings = settings or self.settings

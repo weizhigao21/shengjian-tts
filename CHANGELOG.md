@@ -1,5 +1,26 @@
 # 更新记录
 
+## 0.19.17 · 2026-12-10（批量：上一批跑完到下一批开始，中间不再空等）
+
+**加了一条深度为 1 的流水线：显卡在算第 N 批时，服务侧就把第 N+1 批领好、载荷备齐，交接只剩一次复查和一次写入。**
+
+- **现象**：批量连续生成时，每批之间要空 1–2 秒；界面看着「生成中」，GPU 其实是断的。
+- **实测定位**：每批的 `warm_model=true`、`load_seconds≈0`、`prompt_cache_hit=true`、`ipc_seconds≈0.01`——不是模型重载、不是 CUDA 图重捕获；但 `batch_seconds` 比 `call_seconds` 多 1.1–3.0 秒。多出来的时间花在服务侧：收尾（8 个临时 wav 搬家 + SHA-256 + 校验 + 去静音 + 入库）和凑下一批（`claim_batch` 扫最多 64 行，每行读 gguf 头 + 两次 `Path.resolve()`，离线称重 590 ms），而且这些动作排在 `manager.lock` 后面串行执行。py-spy 对正在跑的服务采样：界面还在 `checking` 时，批线程 4 次停在 `execution_phase()` 等锁、1 次停在 `_execute_batch` 的 `with self.lock`，`voice-queue` 线程 17 次停在 `_work` 的持锁块。
+- **改法**：`_execute_batch` 拆成备货（`_prepare_batch`）、交 GPU（`_submit_batch`）、收尾（`_commit_batch`）三段，批道按「收第 k 批 → 把预取的 k+1 写进管道 → 提交第 k 批」的顺序走，入库收尾与下一批推理并行。新增 `batch-prefetch` 线程：只做认领 + 备货，**从不碰管道**，所以同一时刻永远只有一条未回请求，结果配对与原来等价，worker 协议一个字没改。打断原生引擎这一步从备货挪到写入时做，预取不会误杀正在服务别的段的 audio.cpp。
+- **不丢段**：预取批交给 GPU 之前，用 `store.running_rows` 复查这些行是否仍是 running、没被暂停、没换 Generation；对不上就整批退回队列（`requeue` 只认 running，取消掉的不会复活）。失败、降级、取消、停机同样先丢弃预取批再走原路；队列线程空闲时会接手手里压着的批，不会让段一直挂在「生成中」。
+- **兼容**：`Process.generate()` 保留为 `submit` + `collect` 的包装，只实现老接口的进程（含测试替身）不会被预取认领，行为与 0.19.16 完全一致；`segments`/`cache` 无表结构变更，旧数据目录不需要迁移。想退回老节奏设环境变量 `SHENGJIAN_BATCH_PIPELINE=0`。
+- **可观测**：每段的推理记录新增 `pipelined`（这批是不是预取上来的）与 `handoff_seconds`（交接花了多久）；`/health` 的 `inference.pipeline` 显示 `ready/job_id/indices/prepared/dropped/reason`，空隙有没有压掉不用看界面。
+- **部署后实测**：本机同音色 32 段（`max_batch_size=8`，4 批）批间空隙 **平均 0.19 秒**（0.14–0.24 秒），合计 0.6 秒、占模型净用时 3%；改动前同口径观察是每批 0.8–2.5 秒。4 批里 3 批走流水线（首批无从预取），`handoff_seconds` 最大 0.001 秒，`inference.pipeline` 显示 `prepared=5 / dropped=0`；126 次 `/health` 采样全部低于 1 秒。跨作品/任务切换时的 12–18 秒本轮未专门复现，不在本项结论内（没查清不下结论）。细节见 `docs/批量流水线预取-方案-2026-12-10.md` 第八节。
+- **测试**：新增 `tests/test_batch_pipeline.py`（9 例：交接顺序、取消、hard 暂停、失败后不丢下一批、只认老接口时退回串行、环境变量开关、健康检查面板、停机收尾、`running_rows` 过滤）；`tests/test_batch_inference.py` 增 1 例真进程 submit/collect 配对与「一次只挂一条」守卫；全量 pytest 通过。
+
+- **顺带修掉一个现场问题：过期音频清理风暴**。排查时本机 `/health` 连 60 秒都不回，栈停在
+  `voice-queue → _work → expired → release → audio_references`：清理时逐组问「还有谁引用这个文件」，
+  每次问都是一遍全表扫描（segments 93,394 行，实测 0.75 秒/组），本机积压 3,540 组 → 一轮 2,465 秒
+  （41 分钟），全程持着调度锁。界面那两条「连接服务失败: timed out」和批间偶尔几十秒的空隙就是它。
+  改法：引用反查走新增的 `(audio, audio_storage)` 索引并一次批量问完（库快照实测 0.01 毫秒/组）；
+  一轮最多处理 500 组、剩余多时 5 秒后再来一轮；清理整体搬出调度锁；批量查询万一失败退回逐条问，
+  宁可慢也不误删。
+
 ## 0.19.16 · 2026-12-10（批量云生成跑到一半不再整批丢掉）
 
 **修掉「服务突然断掉、这一批没跑完」：模型别名不再放在会被清理的临时目录、路径搬家能自己找回、引擎进程没了改成降批重试一次。**
