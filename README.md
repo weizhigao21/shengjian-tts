@@ -266,7 +266,7 @@ WorkBuddy 的 MCP 配置（设置 → MCP）：
 | 工具 | 作用 |
 | :--- | :--- |
 | `list_voices` | 列出可用音色，拿到 `voice_id` |
-| `speak` | 一句话出声，返回 WAV 的**本地绝对路径** |
+| `speak` | 一段文字用 `text`；多条独立文本用 `texts`，一次提交、返回每条 WAV 的**本地绝对路径**，后端由服务自动决定 |
 | `speak_dialogue` | 多角色对白，每句用各自的音色 |
 | `get_job` | 查生成进度与已完成片段 |
 | `transcribe` | 音频转文字，带每行起止时间 |
@@ -288,9 +288,9 @@ WorkBuddy 的 MCP 配置（设置 → MCP）：
 
 0.10.1 起这条链路按 token 预算收紧：`get_subtitle` 默认 `format="compact"`、`limit=50`、不带时间码，返回 `columns` 和 `lines` 数组；430 行真实会话从 62.9KB 降到约 15.7KB，连续读同一会话可带 `revision` 作为 `known_revision`，未变化只回 142B。写回默认只返回 `line_count/translated_lines/revision/run_id/issues/memory_written`，不再回显 39.4KB 全文（回执约 0.2KB）；要调试全文才传 `include_translation=true`。`target_lang` 现在必填，写 `zh-CN` 会统一落成 `zh`。
 
-返回本地路径而不是 http 链接：AI 客户端常在沙箱里，抓不到 `127.0.0.1`，但能直接读文件。文字里的 markdown 会自动清掉，长文本按句切段，每段一条音频。术语和记忆的删除都只做软删除；MCP 不暴露删除识别记录、删除音频、读写任意文件或执行命令的能力。
+返回本地路径而不是 http 链接：AI 客户端常在沙箱里，抓不到 `127.0.0.1`，但能直接读文件。文字里的 markdown 会自动清掉，长文本按句切段，每段一条音频。`speak` 的 `texts` 走对外批量接口（一次提交多条独立文本，自动合批，批量不可用时回退原生），这些批次不出现在侧栏，返回 `batch_id` 与逐条音频；`text` 生成的单篇作品仍在侧栏，标题带 `AI：` 前缀。术语和记忆的删除都只做软删除；MCP 不暴露删除识别记录、删除音频、读写任意文件或执行命令的能力。
 
-服务地址默认 `http://127.0.0.1:8765`，可用 `SHENGJIAN_API` 覆盖；单次等待上限由 `SHENGJIAN_MCP_WAIT` 控制（默认 120 秒），超过就返回 `job_id`，让 AI 用 `get_job` 接着查。生成的任务会出现在侧栏，标题带 `AI：` 前缀，便于识别和清理。
+服务地址默认 `http://127.0.0.1:8765`，可用 `SHENGJIAN_API` 覆盖；单次等待上限由 `SHENGJIAN_MCP_WAIT` 控制（默认 120 秒），超过就返回 `job_id`（`texts` 返回 `batch_id`），让 AI 用 `get_job` 接着查。生成的任务会出现在侧栏，标题带 `AI：` 前缀，便于识别和清理。
 
 ## 常用说明
 

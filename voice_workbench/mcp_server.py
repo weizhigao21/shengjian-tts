@@ -35,6 +35,7 @@ PROTOCOL = "2024-11-05"
 WAIT_SECONDS = float(os.environ.get("SHENGJIAN_MCP_WAIT", "120"))
 CHUNK_CHARS = 180
 MAX_CHUNKS = 300
+MAX_ITEMS = 200
 
 _ROOT: Path | None = None
 _CACHE = {"at": 0.0, "usable": [], "broken": []}
@@ -76,11 +77,23 @@ def _describe(response):
     return f"{message}。{hint}" if hint else str(message)
 
 
-def _audio_path(filename):
+def _data_root():
     global _ROOT
     if _ROOT is None:
         _ROOT = Path(_call("GET", "/health")["data_dir"])
-    return str(_ROOT / "audio" / filename)
+    return _ROOT
+
+
+def _audio_path(filename):
+    return str(_data_root() / "audio" / filename)
+
+
+def _delivered_path(url):
+    """把服务返回的 /audio/x.wav、/workflow/audio/x.wav 还原成本机绝对路径。"""
+    if not url:
+        return None
+    folder = "workflow-audio" if str(url).startswith("/workflow/audio/") else "audio"
+    return str(_data_root() / folder / str(url).rsplit("/", 1)[-1])
 
 
 # ---------------------------------------------------------------- 音色
@@ -244,7 +257,12 @@ def tool_list_voices(arguments):
 
 
 def tool_speak(arguments):
+    texts = arguments.get("texts")
     text = (arguments.get("text") or "").strip()
+    if texts and text:
+        raise ToolError("text 和 texts 只能给一个：一篇连续文字用 text，多条独立文本用 texts。")
+    if texts:
+        return _speak_many(texts, arguments)
     if not text:
         raise ToolError("text 不能为空。")
     chunks = _split(text)
@@ -258,6 +276,99 @@ def tool_speak(arguments):
         return {"status": "generating", "job_id": submitted["job_id"], "segment_count": len(chunks),
                 "message": "仍在生成，已等待 " + str(int(WAIT_SECONDS)) + " 秒。可用 get_job 查询进度。"}
     return _collect(job, submitted["job_id"], voice)
+
+
+def _batch_items(texts):
+    """把 texts 归一成对外批量接口的 items；空项跳过，id 用来对回原文。"""
+    items, seen = [], set()
+    for number, entry in enumerate(texts, 1):
+        if isinstance(entry, str):
+            text, ident = entry.strip(), None
+        elif isinstance(entry, dict):
+            text, ident = str(entry.get("text") or "").strip(), entry.get("id")
+        else:
+            raise ToolError("texts 的每一项要是字符串，或带 text/id 的对象。")
+        if not text:
+            continue
+        if len(text) > 5000:
+            raise ToolError("texts 第 " + str(number) + " 条超过 5000 字；请拆成多条，或改用 text 生成一篇连续作品。")
+        if ident is not None:
+            ident = str(ident).strip()
+            if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", ident):
+                raise ToolError("texts 第 " + str(number) + " 条的 id 只能含字母、数字、下划线、点和短横线。")
+            if ident in seen:
+                raise ToolError("texts 里的 id 不能重复：" + ident)
+            seen.add(ident)
+        items.append({"id": ident, "text": text} if ident else {"text": text})
+    if not items:
+        raise ToolError("texts 里没有可朗读的文字。")
+    if len(items) > MAX_ITEMS:
+        raise ToolError("一次最多提交 " + str(MAX_ITEMS) + " 条文本，请分批调用。")
+    return items
+
+
+def _speak_many(texts, arguments):
+    """多条独立文本走对外批量接口：调用方只描述内容，路由与合批由服务决定。"""
+    if not isinstance(texts, list):
+        raise ToolError("texts 要是数组，每项是一条独立文本。")
+    items = _batch_items(texts)
+    voice = _resolve_voice(arguments.get("voice_id"), arguments.get("speaker"))
+    body = {"title": arguments.get("title") or ("AI 批量：" + str(len(items)) + " 条"),
+            "voice_id": voice["id"], "items": items}
+    overrides = _overrides(arguments)
+    if overrides:
+        body["overrides"] = overrides
+    submitted = _call("POST", "/inference/batches", json=body, timeout=60.0)
+    batch_id = str(submitted.get("batch_id") or "")
+    if not batch_id:
+        raise ToolError("服务没有返回 batch_id，批量提交失败。")
+    view = _wait_batch(batch_id)
+    if view is None:
+        return {"status": "generating", "batch_id": batch_id, "count": len(items),
+                "completed": submitted.get("completed"), "total": submitted.get("total"),
+                "message": "仍在生成，已等待 " + str(int(WAIT_SECONDS)) + " 秒。可用 get_job 传 batch_id 查询。"}
+    return _batch_result(view, batch_id)
+
+
+def _wait_batch(batch_id, seconds=WAIT_SECONDS):
+    deadline = time.monotonic() + seconds
+    while True:
+        view = _call("GET", "/inference/batches/" + batch_id)
+        if view.get("status") in ("done", "failed", "cancelled"):
+            return view
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.5)
+
+
+def _batch_result(view, batch_id):
+    items = view.get("items") or []
+    entries = []
+    for item in items:
+        error = item.get("error")
+        entries.append({
+            "id": item.get("id"),
+            "index": item.get("index"),
+            "status": item.get("state"),
+            "audio_path": _delivered_path(item.get("audio_url")),
+            "error": error.get("message") if isinstance(error, dict) else error,
+        })
+    done = [entry for entry in entries if entry["status"] == "done" and entry["audio_path"]]
+    failed = [entry for entry in entries if entry["status"] in ("failed", "cancelled")]
+    if not done and failed:
+        raise ToolError("批量生成失败：" + str(failed[0].get("error") or "这一批没有产出音频"))
+    result = {
+        "batch_id": batch_id,
+        "status": view.get("status"),
+        "count": len(entries),
+        "completed": view.get("completed"),
+        "failed": view.get("failed"),
+        "audio_paths": [entry["audio_path"] for entry in done],
+        "items": entries,
+    }
+    if failed:
+        result["note"] = "有 " + str(len(failed)) + " 条失败或取消，items 里带 error。"
+    return result
 
 
 def tool_speak_dialogue(arguments):
@@ -304,7 +415,7 @@ def tool_get_job(arguments):
     segments = [{
         "index": s.get("idx"),
         "status": s.get("status"),
-        "audio_path": _audio_path(s["audio"]) if s.get("audio") else None,
+        "audio_path": _delivered_path(s.get("audio_url")) if s.get("audio_url") else _audio_path(s["audio"]) if s.get("audio") else None,
         "error": (s.get("error") or {}).get("message"),
     } for s in job.get("segments") or []]
     return {"job_id": job_id, "status": job.get("status"), "segments": segments}
@@ -683,18 +794,30 @@ TOOLS = [
     },
     {
         "name": "speak",
-        "description": "把文字转成本机 WAV，返回绝对路径。自动清 markdown、按句分段。",
+        "description": "把文字转换成本机 WAV，返回绝对路径。一篇连续文字用 text（自动按句分段）；多条彼此独立的文本用 texts，一次提交、按顺序返回每条音频，不要循环调用。用哪个推理后端由服务决定，调用方不需要指定。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "text": {"type": "string", "description": "要朗读的文字。会清理 markdown，按句切分。"},
+                "text": {"type": "string", "description": "一篇连续文字。会清理 markdown，按句切分；与 texts 二选一。"},
+                "texts": {
+                    "type": "array",
+                    "description": "多条彼此独立的文本（例如一批文案、多条标题、一段一段的旁白），各自生成一条音频；与 text 二选一。",
+                    "items": {
+                        "anyOf": [
+                            {"type": "string"},
+                            {"type": "object", "properties": {
+                                "id": {"type": "string", "description": "可选，用来把结果对回原文，需唯一。"},
+                                "text": {"type": "string", "description": "这一条要朗读的文字。"},
+                            }, "required": ["text"]},
+                        ]
+                    },
+                },
                 "voice_id": {"type": "string", "description": "音色 ID，来自 list_voices。省略时用第一个可用音色。"},
                 "speaker": {"type": "string", "description": "音色名称，作为 voice_id 的替代写法，例如「御姐」。"},
                 "speed": {"type": "number", "description": "语速 0.5–2，1 为原速。仅部分模型支持。"},
                 "emotion": {"type": "string", "description": "情绪描述（如「低沉、克制」）。仅 IndexTTS 等支持文字引导的模型生效。"},
-                "title": {"type": "string", "description": "作品标题，省略时自动取正文前 20 字并加 AI 前缀。"},
+                "title": {"type": "string", "description": "作品标题，省略时自动取正文前 20 字并加 AI 前缀；texts 时默认「AI 批量：N 条」。"},
             },
-            "required": ["text"],
         },
         "run": tool_speak,
     },
@@ -726,7 +849,7 @@ TOOLS = [
     },
     {
         "name": "get_job",
-        "description": "查生成任务进度；speak 返回 generating 时继续查。",
+        "description": "查生成任务进度；speak 返回 generating 时继续查。job_id 也可传 texts 批量返回的 batch_id。",
         "inputSchema": {
             "type": "object",
             "properties": {"job_id": {"type": "string", "description": "speak 返回的 job_id。"}},

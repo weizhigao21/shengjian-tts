@@ -31,6 +31,13 @@ MCP 进程只做协议翻译，所有读写都转给已经在运行的声笺 HTT
 
 `list_voices`、`speak`、`speak_dialogue`、`get_job`、`transcribe`。音频只返回本机绝对路径，不返回 HTTP 链接。
 
+`speak` 有两种内容形态，调用方只描述内容，**不需要也不能选择推理后端**：
+
+- `text`：一篇连续文字。服务按句切成 180 字左右的片段，长稿在批量后端就绪时会自动合批。
+- `texts`：多条彼此独立的文本（一批文案、多条标题、分段旁白），一次提交、返回每条音频；内部走 `/inference/batches`，批量不可用时自动回退原生引擎。每项可以是字符串，或 `{"id": "...", "text": "..."}`，`id` 用于把结果对回原文。
+- 两者只能给一个；单条上限 5000 字、单次最多 200 条。超时返回 `batch_id`，可用 `get_job` 继续查。
+
+
 ### 字幕与翻译
 
 `list_translation_sessions`、`get_subtitle`、`correct_subtitle`、`list_translation_terms`、`add_translation_term`、`update_translation_term`、`disable_translation_term`、`list_translation_memory`、`add_translation_memory`、`update_translation_memory`、`delete_translation_memory`、`translate_subtitle`、`save_translation`、`list_translation_runs`、`get_translation_run`。

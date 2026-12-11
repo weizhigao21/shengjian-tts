@@ -171,3 +171,69 @@ def test_get_job_maps_audio_to_local_path(monkeypatch):
     assert result["status"] == "running"
     assert result["segments"][0]["audio_path"] == str(Path("C:/tmp/data") / "audio" / "s0.wav")
     assert result["segments"][1]["audio_path"] is None
+
+
+def test_texts_submit_one_batch_and_map_each_audio(monkeypatch):
+    """多条独立文本只调用一次批量接口，调用方不需要指定推理后端。"""
+    root = Path("C:/tmp/data")
+    seen = {"posts": [], "polls": 0}
+
+    def fake(method, path, **kwargs):
+        if path == "/voices":
+            return [{"id": "v1", "name": "御姐", "backend": "audio_cpp"}]
+        if path == "/health":
+            return {"data_dir": str(root)}
+        if path == "/inference/batches" and method == "POST":
+            seen["posts"].append(kwargs["json"])
+            return {"batch_id": "b1", "status": "running", "completed": 0, "total": 2}
+        if path == "/inference/batches/b1":
+            seen["polls"] += 1
+            if seen["polls"] == 1:
+                return {"batch_id": "b1", "status": "running", "completed": 0, "total": 2, "items": []}
+            return {"batch_id": "b1", "status": "done", "completed": 2, "failed": 0, "items": [
+                {"id": "a", "index": 1, "state": "done", "audio_url": "/audio/a.wav", "error": None},
+                {"id": "b", "index": 2, "state": "done", "audio_url": "/audio/b.wav", "error": None}]}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(mcp, "_call", fake)
+    result = mcp.tool_speak({"texts": [{"id": "a", "text": "第一条"}, "第二条"]})
+
+    assert seen["posts"] == [{"title": "AI 批量：2 条", "voice_id": "v1",
+                              "items": [{"id": "a", "text": "第一条"}, {"text": "第二条"}]}]
+    assert result["batch_id"] == "b1" and result["status"] == "done"
+    assert result["audio_paths"] == [str(root / "audio" / "a.wav"), str(root / "audio" / "b.wav")]
+    assert [item["id"] for item in result["items"]] == ["a", "b"]
+
+
+def test_text_and_texts_are_mutually_exclusive(monkeypatch):
+    monkeypatch.setattr(mcp, "_call", lambda method, path, **kw: [{"id": "v1", "name": "御姐"}])
+    with pytest.raises(mcp.ToolError) as error:
+        mcp.tool_speak({"text": "一篇", "texts": ["另一篇"]})
+    assert "只能给一个" in str(error.value)
+
+
+def test_texts_reject_oversized_or_duplicate_items(monkeypatch):
+    monkeypatch.setattr(mcp, "_call", lambda method, path, **kw: [{"id": "v1", "name": "御姐"}])
+    with pytest.raises(mcp.ToolError) as error:
+        mcp.tool_speak({"texts": ["字" * 5001]})
+    assert "5000" in str(error.value)
+    with pytest.raises(mcp.ToolError) as error:
+        mcp.tool_speak({"texts": [{"id": "x", "text": "一"}, {"id": "x", "text": "二"}]})
+    assert "重复" in str(error.value)
+
+
+def test_batch_without_any_audio_reports_the_item_error(monkeypatch):
+    root = Path("C:/tmp/data")
+    def fake(method, path, **kwargs):
+        if path == "/voices":
+            return [{"id": "v1", "name": "御姐"}]
+        if path == "/health":
+            return {"data_dir": str(root)}
+        if path == "/inference/batches" and method == "POST":
+            return {"batch_id": "b1", "status": "failed", "completed": 0, "total": 1}
+        return {"batch_id": "b1", "status": "failed", "completed": 0, "failed": 1, "items": [
+            {"id": None, "index": 1, "state": "failed", "audio_url": None, "error": {"message": "参考音频失效"}}]}
+    monkeypatch.setattr(mcp, "_call", fake)
+    with pytest.raises(mcp.ToolError) as error:
+        mcp.tool_speak({"texts": ["一条"]})
+    assert "参考音频失效" in str(error.value)
