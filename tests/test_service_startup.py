@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from voice_workbench.gui import Window
+from voice_workbench.desktop.controllers.service import SERVICE_STARTUP_GRACE
 from voice_workbench.service_status import startup_failure
 from voice_workbench.services.port_guard import Occupant, Release
 
@@ -161,6 +162,30 @@ def test_a_cleared_leftover_lets_the_service_start(tmp_path, qtbot, monkeypatch)
 
     assert window.process is process and window.owns_service
     assert not window.service_blocked and window.banner.text() == "服务启动中…"
+    window.owns_service, window.process = False, None
+    window.close()
+
+
+def test_cold_start_connection_refused_is_a_starting_state_not_a_failure(tmp_path, qtbot, monkeypatch):
+    window = window_without_service(tmp_path, qtbot, monkeypatch)
+    process = SimpleNamespace(poll=lambda: None)
+    monkeypatch.setattr("voice_workbench.gui.subprocess.Popen", lambda *a, **k: process)
+    monkeypatch.setattr("voice_workbench.gui.QTimer.singleShot", lambda *args: None)
+    window._launch_service()
+    failures = []
+    monkeypatch.setattr(window, "call", lambda fetch, render, fail=None: failures.append(fail))
+
+    window.poll()
+    failures[0]("[WinError 10061] 由于目标计算机积极拒绝，无法连接。")
+    assert window.banner.text() == "服务启动中…"
+    assert "连接服务失败" not in window.service_log.toPlainText()
+    assert not window.polling
+
+    window.started_at -= SERVICE_STARTUP_GRACE + 1
+    window.poll()
+    failures[1]("[WinError 10061] 由于目标计算机积极拒绝，无法连接。")
+    assert window.banner.text() == "未连接本地服务"
+    assert "连接服务失败" in window.service_log.toPlainText()
     window.owns_service, window.process = False, None
     window.close()
 

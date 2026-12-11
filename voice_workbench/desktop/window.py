@@ -46,6 +46,7 @@ class Window(CreationController, DocumentController, GenerationController, Playb
         self.service_launch_error = None
         self.service_blocked = False
         self.owns_service = False
+        self.started_at = None
         self.voices = []
         self.references = []
         self.jobs = []

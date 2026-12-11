@@ -2,6 +2,7 @@
 from __future__ import annotations
 import os
 import subprocess
+import time
 from pathlib import Path
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QMenu
@@ -14,6 +15,8 @@ from ..api_client import checked
 
 SERVICE_LOG_LIMIT = 10 * 1024 * 1024
 SERVICE_LOG_KEEP = 3
+# 冷启动时服务要一两秒才监听端口；这段窗口内的 10061 是正常的，不写进日志。
+SERVICE_STARTUP_GRACE = 30.0
 
 
 def rotate_service_log(data_dir, limit: int = SERVICE_LOG_LIMIT, keep: int = SERVICE_LOG_KEEP):
@@ -148,9 +151,13 @@ class ServiceController:
                 cwd=PROJECT_ROOT, stdout=self.process_log, stderr=subprocess.STDOUT, env=environment,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             self.owns_service = True
+            self.ready = False
+            self.started_at = time.monotonic()
+            self.last_connection_error = None
             self.set_service_state("服务启动中…", "connecting")
             QTimer.singleShot(200, self.poll)
         except Exception as exc:
+            self.started_at = None
             self.service_launch_error = str(exc)
             self.service_log.append("启动进程失败：" + str(exc))
             self.set_service_state("服务启动失败", "failed")
@@ -221,6 +228,12 @@ class ServiceController:
             if self.owns_service and self.process and self.process.poll() is not None:
                 self._service_output()
                 self._service_failed()
+                return
+            # 刚拉起的服务还在监听前（PyInstaller 冷启动约 1–3 秒），此时 10061
+            # 是启动过程而不是故障：保持「服务启动中…」，日志里不写失败行。
+            if (self.owns_service and not self.ready and self.started_at is not None
+                    and time.monotonic() - self.started_at < SERVICE_STARTUP_GRACE):
+                self.set_service_state("服务启动中…", "connecting")
                 return
             self.ready = False
             self.set_service_state("未连接本地服务", "failed")
