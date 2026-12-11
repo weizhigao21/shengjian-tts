@@ -824,6 +824,7 @@ QLabel[role="settingLabel"] { font-size:13px; font-weight:600; }
 QLabel[role="error"] { padding:10px 12px; background:#fbece6; border-radius:8px; color:#a5432b; font-size:12px; }
 QLabel#appVersion { font-family:Consolas; font-size:11px; color:#9a948a; }
 QLabel[role="mono"] { font-family:Consolas; font-size:11px; color:#9a948a; }
+QLabel[role="tool"] { font-family:Consolas; font-size:11px; color:#6f6b64; }
 QLabel#jobsEmpty { color:#8b8479; border:1px dashed #ddd6ca; border-radius:8px; padding:12px; font-size:11px; }
 QLabel#banner { background:transparent; color:#6f6b64; font-size:12px; }
 QLabel#banner:hover { color:#1c1b19; }
@@ -917,6 +918,7 @@ QTextEdit#scriptEditor:focus { background:#ffffff; }
 QTextEdit#dialogueText { background:#ffffff; border:1px solid #f0ece5; border-radius:8px; padding:7px 9px; font-size:15px; }
 QTextEdit#dialogueText:hover { border-color:#e5e0d8; }
 QTextEdit#dialogueText:focus { border-color:#e7b28d; background:#fffdfb; }
+QLineEdit#code { font-family:Consolas; font-size:12px; background:#fbf8f3; border-color:#e5e0d8; color:#3d3a35; }
 QTextEdit#code { font-family:Consolas; font-size:12px; background:#fbf8f3; border-color:#e5e0d8; }
 QPlainTextEdit#code { font-family:Consolas; font-size:12px; background:#fbf8f3; }
 
